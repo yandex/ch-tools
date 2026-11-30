@@ -1,5 +1,6 @@
 import importlib
 import subprocess
+from contextlib import nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -54,11 +55,20 @@ def test_restart_after_successful_cleanup(
 
 
 @pytest.mark.parametrize(
-    "error,attempts",
-    [("did not receive an exit event", 4), ("permission denied", 1)],
+    "stage,error,attempts",
+    [
+        ("restart", "did not receive an exit event", 4),
+        ("restart", "permission denied", 1),
+        ("stop", "did not receive an exit event", 4),
+        ("stop", "permission denied", 1),
+    ],
 )
-def test_restart_stops_on_cleanup_failure(
-    environment: ModuleType, error: str, attempts: int
+def test_cleanup_failure(
+    environment: ModuleType,
+    stage: str,
+    error: str,
+    attempts: int,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     failed = subprocess.CompletedProcess(["docker", "compose"], 1, stderr=error)
     context = SimpleNamespace(
@@ -67,9 +77,16 @@ def test_restart_stops_on_cleanup_failure(
     with patch.object(
         environment.compose.subprocess, "run", return_value=failed
     ) as run:
-        with pytest.raises(subprocess.CalledProcessError) as exc:
-            environment.restart(context)
-    assert exc.value.stderr == error
+        expected = (
+            pytest.raises(subprocess.CalledProcessError)
+            if stage == "restart"
+            else nullcontext()
+        )
+        with expected as exc:
+            getattr(environment, stage)(context)
+    if exc is not None:
+        assert exc.value.stderr == error
     assert run.call_count == attempts
-    environment.docker.DOCKER_API.networks.list.assert_not_called()
+    assert error in capsys.readouterr().err
+    assert environment.docker.DOCKER_API.networks.list.call_count == (stage == "stop")
     environment.compose.subprocess.check_call.assert_not_called()
