@@ -3,11 +3,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ch_tools.chadmin.internal.part import list_detached_parts
+from ch_tools.chadmin.internal.part import delete_detached_part, list_detached_parts
 from ch_tools.common.clickhouse.client.clickhouse_client import ClickhouseClient
 
 
-def render_query(version: str = "23.9.1.1854", **kwargs: Any) -> str:
+def render_query(version: str = "24.8.14.39", **kwargs: Any) -> str:
     ctx = MagicMock()
     ctx.obj = {"config": {"clickhouse": {"version": version}}}
     with patch(
@@ -22,7 +22,7 @@ def render_query(version: str = "23.9.1.1854", **kwargs: Any) -> str:
     return " ".join(query.split())
 
 
-@pytest.mark.parametrize("version", ["22.8.1.1", "23.8.1.2992", "23.9.1.1854"])
+@pytest.mark.parametrize("version", ["24.8.14.39", "25.8.23.13", "26.3.12.3"])
 def test_no_age_filter_preserves_existing_calls(version: str) -> None:
     query = render_query(version)
     assert "AND (" not in query
@@ -50,10 +50,12 @@ def test_size_can_be_omitted_from_every_select(ages: dict) -> None:
 
 
 @pytest.mark.parametrize("include_size", [False, True])
-def test_size_flag_preserves_older_clickhouse_columns(include_size: bool) -> None:
-    query = render_query("22.8.1.1", include_size=include_size)
-    assert "bytes_on_disk" not in query
-    assert "path" not in query
+def test_size_flag_preserves_path_on_oldest_supported_clickhouse(
+    include_size: bool,
+) -> None:
+    query = render_query("24.8.14.39", include_size=include_size)
+    assert ("bytes_on_disk" in query) == include_size
+    assert "path" in query
 
 
 @pytest.mark.parametrize("empty,non_empty", [(0, 0), (0, None), (None, 0)])
@@ -149,3 +151,20 @@ def test_json_list_without_age_filter_still_works() -> None:
             list_detached_parts(MagicMock(), use_part_list_from_json="parts.json")
             == parts
         )
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_manual_suffixed_delete_uses_current_disk_api(dry_run: bool) -> None:
+    part = {
+        "database": "db",
+        "table": "test",
+        "name": "broken_1_1_1_0_try1",
+        "disk_name": "local",
+        "path": "/data/store/table/detached/broken_1_1_1_0_try1",
+    }
+    disks = {"local": {"name": "local", "path": "/data/"}}
+    with patch("ch_tools.chadmin.internal.part.remove_from_ch_disk") as remove:
+        delete_detached_part(MagicMock(), part, disks, dry_run=dry_run)
+    remove.assert_called_once_with(
+        "local", "store/table/detached/broken_1_1_1_0_try1", dry_run=dry_run
+    )
