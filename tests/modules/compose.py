@@ -7,14 +7,18 @@ import random
 import shlex
 import shutil
 import subprocess
+import sys
 
 import docker
 import yaml
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_fixed
 
 from . import utils
 from .typing import ContextT
 
 DOCKER_API = docker.from_env()
+COMPOSE_DOWN_MAX_ATTEMPTS = 4
+COMPOSE_DOWN_RETRY_INTERVAL = 2
 
 
 @utils.env_stage("create", fail=True)
@@ -63,7 +67,16 @@ def startup_containers(context: ContextT) -> None:
     _call_compose(context.conf, action)
 
 
-@utils.env_stage("stop", fail=False)
+@utils.env_stage("stop", fail=True)
+@retry(
+    retry=retry_if_exception(
+        lambda error: isinstance(error, subprocess.CalledProcessError)
+        and "did not receive an exit event" in (error.stderr or "")
+    ),
+    stop=stop_after_attempt(COMPOSE_DOWN_MAX_ATTEMPTS),
+    wait=wait_fixed(COMPOSE_DOWN_RETRY_INTERVAL),
+    reraise=True,
+)
 def shutdown_containers(context: ContextT) -> None:
     """
     Shutdown and remove docker containers.
@@ -232,4 +245,15 @@ def _call_compose_on_config(conf_path: str, project_name: str, action: str) -> N
 
     compose_cmd = f"{docker_compose} --file {conf_path} -p {project_name} {action}"
     # Note: build paths are resolved relative to config file location.
+    if action == "down --volumes":
+        # Preserve Docker's error for targeted retries and keep it in the CI log.
+        result = subprocess.run(
+            shlex.split(compose_cmd),
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        sys.stderr.write(result.stderr)
+        result.check_returncode()
+        return
     subprocess.check_call(shlex.split(compose_cmd))
