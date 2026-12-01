@@ -13,6 +13,8 @@ import docker
 import yaml
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_fixed
 
+from ch_tools.common import logging
+
 from . import utils
 from .typing import ContextT
 
@@ -75,6 +77,9 @@ def startup_containers(context: ContextT) -> None:
     ),
     stop=stop_after_attempt(COMPOSE_DOWN_MAX_ATTEMPTS),
     wait=wait_fixed(COMPOSE_DOWN_RETRY_INTERVAL),
+    before_sleep=lambda state: logging.warning(
+        "docker compose down failed (attempt {}), retrying", state.attempt_number
+    ),
     reraise=True,
 )
 def shutdown_containers(context: ContextT) -> None:
@@ -245,7 +250,7 @@ def _call_compose_on_config(conf_path: str, project_name: str, action: str) -> N
 
     compose_cmd = f"{docker_compose} --file {conf_path} -p {project_name} {action}"
     # Note: build paths are resolved relative to config file location.
-    if action == "down --volumes":
+    if action.startswith("down"):
         # Preserve Docker's error for targeted retries and keep it in the CI log.
         result = subprocess.run(
             shlex.split(compose_cmd),
