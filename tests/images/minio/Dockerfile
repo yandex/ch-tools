@@ -9,4 +9,4 @@ HEALTHCHECK --interval=30s --timeout=5s CMD curl --fail --silent http://localhos
 
 EXPOSE 9000
 
-CMD ["server", "/export"]
+CMD ["server", "/export", "--console-address", ":9001"]
