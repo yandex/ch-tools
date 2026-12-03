@@ -124,6 +124,8 @@ def _execute_partition_id(
     partition_id: str,
     dry_run: bool,
 ) -> None:
+    # The TCP client parses PART and PARTITION operands locally. A 23.3 client
+    # requires a string literal even when the server supports a bound operand.
     timeout = ctx.obj["config"]["clickhouse"]["alter_table_timeout"]
     execute_query(
         ctx,

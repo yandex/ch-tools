@@ -435,15 +435,16 @@ def _analyze_wide_with_substreams(
 def _hash_stream_names(ctx: Context, streams: List[str]) -> List[str]:
     if not streams:
         return []
+    # Stream lists can exceed the TCP client's per-argument size limit.
+    items = ",".join(quote_string(stream) for stream in streams)
     rows = execute_query(
         ctx,
-        """
+        f"""
         SELECT arrayMap(
             x -> lower(hex(reverse(CAST(sipHash128(x), 'FixedString(16)')))),
-            {streams:Array(String)}
+            [{items}]
         )
         """,
-        parameters={"streams": streams},
         format_="JSONCompact",
     )["data"]
     return list(rows[0][0])

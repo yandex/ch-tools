@@ -99,7 +99,7 @@ class ClickhouseClient:  # pylint: disable=too-many-instance-attributes
         verify = self.cert_path if port == ClickhousePort.HTTPS else None
         try:
             if query:
-                body = query.execution_sql.encode("utf-8")
+                body = query.render(masked=False).encode("utf-8")
                 if post_data is not None:
                     body += b"\n" + json.dumps(post_data, allow_nan=False).encode(
                         "utf-8"
@@ -189,7 +189,7 @@ class ClickhouseClient:  # pylint: disable=too-many-instance-attributes
             ) as proc:
                 try:
                     stdout, _stderr = proc.communicate(
-                        input=query.execution_sql.encode()
+                        input=query.render(masked=False).encode()
                     )
                 except BaseException:
                     while True:
@@ -235,11 +235,17 @@ class ClickhouseClient:  # pylint: disable=too-many-instance-attributes
         ``query`` may be ``None`` to perform a connectivity check (used by
         :meth:`ping`); in that case an HTTP GET to the server root is issued.
 
-        ``parameters`` binds named ClickHouse placeholders independently of the
-        Jinja ``query_args``. Pass a string for String, Identifier(name) for
-        Identifier, and a list of strings for Array(String). The TCP client
-        receives parameters as arguments. HTTP uses URL parameters when a setting
-        conflicts with multipart field names. Keep credentials in the private query.
+        Use native placeholders and ``parameters`` for fixed SQL. Pass raw names
+        as Identifier(name), strings for String, and string lists for Array(String).
+        In conditional Jinja clauses, use the bind or bind_identifier filter so
+        only values in the rendered clauses are sent. Use literal or quote_string
+        for grammar positions that require a string literal, and identifier or
+        quote_identifier for positions that require a rendered identifier.
+
+        Echo and dry-run print SET statements for explicit parameters. Template
+        filters render their values inline for display. Keep credentials in masked
+        SQL: TCP sends bindings in argv, and HTTP can send them in the URL when
+        a setting conflicts with multipart field names.
 
         Retries transient errors using exponential back-off.
         ``retry_max_attempts`` overrides the configured number of attempts for
@@ -397,30 +403,27 @@ class ClickhouseClient:  # pylint: disable=too-many-instance-attributes
     def _render_statement(
         self, query: Query, args: Dict[str, Any], bound: Optional[dict[str, Parameter]]
     ) -> Query:
+        # A deferred query already contains rendered SQL. Only fragments passed
+        # as template values can contain secrets without becoming Jinja source.
+        if query.contains_secrets:
+            raise ValueError("Pass secret-bearing SQL as a template argument")
+        source = str(query)
         if not any(
             isinstance(arg, Query) and arg.contains_secrets for arg in args.values()
         ):
             return Query(
-                render_template(
-                    query.value,
-                    args,
-                    self.get_clickhouse_version,
-                    None if query.contains_secrets else bound,
-                ),
-                query.sensitive_args,
+                render_template(source, args, self.get_clickhouse_version, bound)
             )
 
-        source = query.value
-
         def render(masked: bool) -> str:
-            # Insert each fragment as data so braces in names and credentials survive.
-            bindings = args.copy()
-            for key, arg in args.items():
-                if isinstance(arg, Query):
-                    bindings[key] = arg.display_sql if masked else arg.execution_sql
+            # Insert fragments as data so braces in names and credentials survive.
+            bindings = {
+                key: arg.render(masked=masked) if isinstance(arg, Query) else arg
+                for key, arg in args.items()
+            }
             return self.render_query(source, **bindings)
 
-        return Query(render, query.sensitive_args)
+        return Query(render)
 
     def render_query(self, query: str, **kwargs: Any) -> str:
         """Render standalone SQL for callers that consume or display the text."""
