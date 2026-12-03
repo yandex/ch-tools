@@ -52,6 +52,7 @@ from ch_tools.common.clickhouse.client.clickhouse_client import (
     ClickhouseClient,
     clickhouse_client,
 )
+from ch_tools.common.clickhouse.client.error import ClickhouseError
 from ch_tools.common.clickhouse.client.parameters import table_ref_parameters
 from ch_tools.common.clickhouse.client.query import Query
 from ch_tools.common.clickhouse.client.query_output_format import OutputFormat
@@ -411,13 +412,17 @@ def _cleanup_old_service_tables_and_queries(ctx: Context) -> None:
             base_name = f"{table_prefix}{disk_conf.name}"
             table_pattern = f"{base_name}_%"
 
-            kill_process(
-                ctx,
-                query_template=f"INSERT INTO%{table_pattern}",
-                query_kind="Insert",
-                user=clickhouse_client(ctx).user,
-                ignore_no_match=True,
-            )
+            try:
+                kill_process(
+                    ctx,
+                    query_template=f"INSERT INTO%{table_pattern}",
+                    query_kind="Insert",
+                    user=clickhouse_client(ctx).user,
+                    ignore_no_match=True,
+                )
+            except ClickhouseError as exc:
+                if exc.code != 785:  # NOTHING_TO_KILL
+                    raise
 
             tables = list_tables(
                 ctx, database_name=database, table_pattern=table_pattern
@@ -543,7 +548,7 @@ def _local_blobs_table(
                 ctx, REMOTE_DATA_PATHS_TABLE, Scope.SHARD, cluster_name=None
             )
 
-            local_blobs_query = _get_fill_local_blobs_table_query(ctx)
+            local_blobs_query = _get_fill_local_blobs_table_query()
 
             timeout = config["antijoin_timeout"]
             query_settings = {"receive_timeout": timeout, "max_execution_time": 0}
@@ -1093,10 +1098,7 @@ def _sanity_check_before_cleanup(
             )
 
     perform_check_paths()
-
-    # Size validation is only available in ClickHouse 23.3+ (when 'size' column exists in system.remote_data_paths)
-    if match_ch_version(ctx, min_version="23.3"):
-        perform_check_size()
+    perform_check_size()
 
 
 def _collect_remote_blobs(
@@ -1316,20 +1318,7 @@ def _create_space_usage_table(
     )
 
 
-def _get_fill_local_blobs_table_query(
-    ctx: Context,
-) -> str:
-    """
-    Column 'size' in remote_data_paths is supported since 23.3.
-    """
-    settings = "SETTINGS skip_unavailable_shards=0"
-    if match_ch_version(ctx, "24.3"):
-        settings += ", traverse_shadow_remote_data_paths=1"
-
-    size = "size"
-    if not match_ch_version(ctx, "23.3"):
-        size = "0"
-
+def _get_fill_local_blobs_table_query() -> str:
     return f"""
         INSERT INTO {{db:Identifier}}.{{tbl:Identifier}}
             SELECT
@@ -1340,11 +1329,11 @@ def _get_fill_local_blobs_table_query(
                     position(local_path, 'detached/') > 0, '{LocalState.DETACHED}',
                     '{LocalState.ACTIVE}'
                 ) AS status,
-                {size} AS obj_size,
+                size AS obj_size,
                 1 AS ref_count
                 FROM {{{{ remote_data_paths_table }}}}
                 WHERE disk_name = {{{{ disk_name|bind }}}}
-                {settings}
+                SETTINGS skip_unavailable_shards=0, traverse_shadow_remote_data_paths=1
     """
 
 

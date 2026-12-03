@@ -78,7 +78,12 @@ def _run_stage(stage: str, context: ContextT) -> None:
     _init_context(context, reuse_state=stage != "create")
 
     for step in STAGES[stage]:
-        step(context)
+        try:
+            step(context)
+        except Exception:
+            # Final teardown is best effort; reset failures must stop setup.
+            if stage != "stop":
+                raise
 
 
 def _init_context(context: ContextT, reuse_state: bool = True) -> None:

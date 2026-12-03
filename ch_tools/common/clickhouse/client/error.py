@@ -16,7 +16,7 @@ class ClickhouseError(Exception):
         self.response = response
         if hide_response:
             detail = f"HTTP {response.status_code}"
-            code = self.exception_code
+            code = self.code
             if code is not None:
                 detail += f" (ClickHouse code {code})"
         else:
@@ -24,7 +24,10 @@ class ClickhouseError(Exception):
         super().__init__(f"{detail}\n\nQuery: {self.query}")
 
     @property
-    def exception_code(self) -> Optional[int]:
+    def code(self) -> Optional[int]:
+        """ClickHouse sends the exception code in an HTTP response header."""
+        if self.response is None:
+            return None
         try:
             return int(self.response.headers.get("X-ClickHouse-Exception-Code", ""))
         except (TypeError, ValueError):

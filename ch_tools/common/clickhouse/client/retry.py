@@ -43,7 +43,7 @@ def is_transient_error(exc: BaseException) -> bool:
             return False
         if exc.response.status_code in RETRYABLE_HTTP_STATUS_CODES:
             return True
-        return exc.exception_code in RETRYABLE_CLICKHOUSE_ERROR_CODES
+        return exc.code in RETRYABLE_CLICKHOUSE_ERROR_CODES
 
     return False
 

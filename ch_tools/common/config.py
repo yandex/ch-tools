@@ -101,6 +101,10 @@ DEFAULT_CONFIG = {
     },
     # Configuration of chadmin tool commands and options.
     "chadmin": {
+        "detached-parts-cleanup": {
+            "with_reason_retention": 2592000,
+            "without_reason_retention": 0,
+        },
         "database": {
             "lock": {
                 "root_path": "/chadmin/db_lock",  # ZooKeeper path for database locks

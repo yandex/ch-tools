@@ -11,18 +11,15 @@ from ch_tools.chadmin.internal.object_storage.broken_part_recovery import (
 )
 from ch_tools.chadmin.internal.part import (
     attach_part,
+    delete_detached_part,
     detach_part,
-    drop_detached_part,
-    drop_detached_part_from_disk,
     drop_part,
     get_disks,
     list_detached_parts,
     list_parts,
     move_part,
-    part_has_suffix,
     remove_detached_part_prefix_on_disk,
 )
-from ch_tools.chadmin.internal.system import match_ch_version
 from ch_tools.chadmin.internal.table import check_table
 from ch_tools.common import logging
 from ch_tools.common.cli.formatting import format_bytes, print_response
@@ -127,8 +124,7 @@ def list_parts_command(
         result["disk"] = part["disk_name"]
         if detached:
             result["reason"] = part["reason"]
-            if match_ch_version(ctx, min_version="23.1"):
-                result["size"] = part["bytes_on_disk"]
+            result["size"] = part["bytes_on_disk"]
         else:
             result["min_time"] = part["min_time"]
             result["max_time"] = part["max_time"]
@@ -447,24 +443,7 @@ def delete_parts_command(
     for part in parts:
         try:
             if detached:
-                # ClickHouse can't parse detached parts with _tryN suffix
-                # Should delete them using clickhouse-disks
-                # TODO: Remove it after suffixes are allowed in ClickHouse
-                if part_has_suffix(part["name"]):
-                    drop_detached_part_from_disk(
-                        ctx,
-                        disks[part["disk_name"]],
-                        part["path"],
-                        dry_run,
-                    )
-                else:
-                    drop_detached_part(
-                        ctx,
-                        part["database"],
-                        part["table"],
-                        part["name"],
-                        dry_run=dry_run,
-                    )
+                delete_detached_part(ctx, part, disks, dry_run=dry_run)
             else:
                 drop_part(
                     ctx, part["database"], part["table"], part["name"], dry_run=dry_run

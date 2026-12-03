@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional
 from click import Context
 
 from ch_tools.chadmin.internal.clickhouse_disks import remove_from_ch_disk
-from ch_tools.chadmin.internal.system import get_version
+from ch_tools.chadmin.internal.system import match_ch_version
 from ch_tools.chadmin.internal.utils import execute_query, get_remote_table_for_hosts
 from ch_tools.common import logging
 
@@ -183,10 +183,25 @@ def list_detached_parts(
     limit: Optional[int] = None,
     use_part_list_from_json: Optional[str] = None,
     use_part_list_required_columns_list: Optional[List[str]] = None,
+    empty_reason_min_age: Optional[int] = None,
+    non_empty_reason_min_age: Optional[int] = None,
+    include_size: bool = True,
 ) -> List[Dict[str, Any]]:
     """
     List detached data parts.
+
+    Age-filtered results include disks_count across all copies of each part,
+    including copies excluded by the selection filters.
+    Set include_size=False to omit the costly bytes_on_disk column from the query.
     """
+    filter_by_age = (
+        empty_reason_min_age is not None or non_empty_reason_min_age is not None
+    )
+    if filter_by_age:
+        if not match_ch_version(ctx, "23.9"):
+            raise RuntimeError(
+                "Detached part age filtering requires ClickHouse 23.9 or above"
+            )
     if use_part_list_from_json:
         return read_and_validate_parts_from_json(
             use_part_list_from_json, use_part_list_required_columns_list
@@ -199,12 +214,38 @@ def list_detached_parts(
             partition_id,
             name,
             disk "disk_name",
-        {% if version_ge('23.1') -%}
             path,
+        {% if include_size -%}
             bytes_on_disk,
         {% endif -%}
             reason
-        FROM system.detached_parts
+        {% if filter_by_age -%}
+            , disks_count
+        {% endif -%}
+        FROM
+        {% if filter_by_age -%}
+        (
+            SELECT
+                database,
+                table,
+                partition_id,
+                name,
+                disk,
+                path,
+            {% if include_size -%}
+                bytes_on_disk,
+            {% endif -%}
+                reason,
+                modification_time,
+                level,
+                uniqExact(disk) OVER (
+                    PARTITION BY database, table, name
+                ) AS disks_count
+            FROM system.detached_parts
+        )
+        {% else -%}
+            system.detached_parts
+        {% endif -%}
         {% if database -%}
         WHERE database {{ format_str_match(database, exact_table) }}
         {% else -%}
@@ -243,6 +284,23 @@ def list_detached_parts(
         {% if reason is not none -%}
           AND reason {{ format_str_match(reason) }}
         {% endif -%}
+        {% if filter_by_age -%}
+          AND (
+            0
+            {% if non_empty_reason_min_age -%}
+            OR (
+              reason != ''
+              AND modification_time < now() - INTERVAL {{ non_empty_reason_min_age }} SECOND
+            )
+            {% endif -%}
+            {% if empty_reason_min_age -%}
+            OR (
+              reason = ''
+              AND modification_time < now() - INTERVAL {{ empty_reason_min_age }} SECOND
+            )
+            {% endif -%}
+          )
+        {% endif -%}
         ORDER BY database, table, name
         {% if limit -%}
         LIMIT {{ limit }}
@@ -265,6 +323,10 @@ def list_detached_parts(
         min_level=min_level,
         max_level=max_level,
         reason=reason,
+        filter_by_age=filter_by_age,
+        empty_reason_min_age=empty_reason_min_age,
+        non_empty_reason_min_age=non_empty_reason_min_age,
+        include_size=include_size,
         limit=limit,
         format_="JSON",
     )["data"]
@@ -406,6 +468,8 @@ def drop_detached_part(
     table: str,
     part_name: str,
     dry_run: bool = False,
+    *,
+    retry_max_attempts: Optional[int] = None,
 ) -> None:
     """
     Drop the specified detached data part.
@@ -422,11 +486,27 @@ def drop_detached_part(
         format_=None,
         echo=True,
         dry_run=dry_run,
+        retry_max_attempts=retry_max_attempts,
     )
 
 
-def drop_detached_part_from_disk(
+def delete_detached_part(
     ctx: Context,
+    part: Dict[str, Any],
+    disks: Dict[str, Dict[str, str]],
+    dry_run: bool = False,
+) -> None:
+    if part_has_suffix(part["name"]):
+        drop_detached_part_from_disk(
+            disks[part["disk_name"]], part["path"], dry_run=dry_run
+        )
+    else:
+        drop_detached_part(
+            ctx, part["database"], part["table"], part["name"], dry_run=dry_run
+        )
+
+
+def drop_detached_part_from_disk(
     disk: Dict[str, str],
     path: str,
     dry_run: bool = False,
@@ -438,7 +518,7 @@ def drop_detached_part_from_disk(
     assert path.startswith(disk["path"])
     path_on_disk = path[len(disk["path"]) :]
 
-    remove_from_ch_disk(disk["name"], path_on_disk, get_version(ctx), dry_run=dry_run)
+    remove_from_ch_disk(disk["name"], path_on_disk, dry_run=dry_run)
 
 
 def remove_detached_part_prefix_on_disk(

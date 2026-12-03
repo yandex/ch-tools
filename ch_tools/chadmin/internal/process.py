@@ -2,7 +2,6 @@ from typing import Any, Dict, List, Optional
 
 from click import ClickException, Context
 
-from ch_tools.chadmin.internal.system import match_ch_version
 from ch_tools.chadmin.internal.utils import execute_query
 from ch_tools.common import logging
 from ch_tools.common.clickhouse.client.parameters import table_parameters
@@ -143,7 +142,7 @@ def kill_process(
             exclude_user=exclude_user,
             query_template=query_template,
             ignore_no_match=ignore_no_match,
-            query_kind=query_kind if match_ch_version(ctx, "23.3") else None,
+            query_kind=query_kind,
         )
     )
 
