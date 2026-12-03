@@ -11,9 +11,7 @@ from ch_tools.chadmin.cli.partition_group import (
 from ch_tools.common.clickhouse.client.clickhouse_client import ClickhouseClient
 
 
-def render_partitions_query(
-    database: str = "", table: str = "", **kwargs: Any
-) -> str:
+def render_partitions_query(database: str = "", table: str = "", **kwargs: Any) -> str:
     """
     Render the query that get_partitions would have executed.
     """
