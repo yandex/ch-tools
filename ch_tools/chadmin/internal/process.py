@@ -5,6 +5,7 @@ from click import ClickException, Context
 from ch_tools.chadmin.internal.utils import execute_query
 from ch_tools.common import logging
 from ch_tools.common.clickhouse.client.parameters import table_parameters
+from ch_tools.common.clickhouse.client.sql import TableRef
 
 
 def get_process(ctx: Context, query_id: str) -> Dict[str, Any]:
@@ -106,6 +107,7 @@ def kill_process(
     query_template: Optional[str] = None,
     query_kind: Optional[str] = None,
     *,
+    insert_target: Optional[TableRef] = None,
     ignore_no_match: bool = False,
 ) -> None:
     """
@@ -126,6 +128,10 @@ def kill_process(
         {% if query_template %}
           AND query ILIKE {{ query_template|bind }}
         {% endif %}
+        {% if target_insert %}
+          AND startsWith(formatQuerySingleLineOrNull(query),
+                         replaceRegexpOne(formatQuerySingleLine({{ target_insert|bind }}), ' SELECT 1$', ' '))
+        {% endif %}
         {% if query_kind %}
           AND query_kind = {{ query_kind|bind }}
         {% endif %}
@@ -141,6 +147,10 @@ def kill_process(
             user=user,
             exclude_user=exclude_user,
             query_template=query_template,
+            # Format both INSERTs with the server parser so equivalent identifier spellings match.
+            target_insert=(
+                f"INSERT INTO {insert_target.sql} SELECT 1" if insert_target else None
+            ),
             ignore_no_match=ignore_no_match,
             query_kind=query_kind,
         )

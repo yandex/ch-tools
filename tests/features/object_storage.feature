@@ -1057,7 +1057,7 @@ Feature: chadmin object-storage commands
     1
     """
 
-  Scenario: Service tables cleanup - only unique tables are removed
+  Scenario: Service tables cleanup - preserve the base table and tables for another disk
     Given merged clickhouse-tools configuration on clickhouse01,clickhouse02
     """
     object_storage:
@@ -1075,19 +1075,25 @@ Feature: chadmin object-storage commands
         ref_count UInt32
     ) ENGINE MergeTree ORDER BY obj_path
     """
-    # Run collect-info - should not touch non-unique tables
+    And we execute query on clickhouse01
+    """
+    CREATE TABLE test.local_blobs_object_storage_cold_00000000_0000_0000_0000_000000000001_20000101_000000
+    (x UInt8) ENGINE=Memory
+    """
+    # Run cleanup for object_storage, which shares a prefix with object_storage_cold.
     When we execute command on clickhouse01
     """
     chadmin object-storage collect-info --to-time 0h --traverse-remote
     """
-    # Verify base table still exists
+    # Both the base table and the other disk's old unique table must survive.
     When we execute query on clickhouse01
     """
     SELECT count() FROM system.tables
     WHERE database = 'test'
-    AND name = 'local_blobs_object_storage'
+    AND name IN ('local_blobs_object_storage',
+                 'local_blobs_object_storage_cold_00000000_0000_0000_0000_000000000001_20000101_000000')
     """
     Then we get response
     """
-    1
+    2
     """

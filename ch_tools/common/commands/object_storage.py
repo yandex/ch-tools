@@ -31,7 +31,6 @@ from ch_tools.chadmin.internal.system import match_ch_backup_version, match_ch_v
 from ch_tools.chadmin.internal.table import (
     delete_table,
     get_table,
-    list_tables,
     table_exists,
 )
 from ch_tools.chadmin.internal.utils import (
@@ -410,47 +409,39 @@ def _cleanup_old_service_tables_and_queries(ctx: Context) -> None:
     for table_prefix in table_prefixes:
         try:
             base_name = f"{table_prefix}{disk_conf.name}"
-            table_pattern = f"{base_name}_%"
-
-            try:
-                kill_process(
-                    ctx,
-                    query_template=f"INSERT INTO%{table_pattern}",
-                    query_kind="Insert",
-                    user=clickhouse_client(ctx).user,
-                    ignore_no_match=True,
-                )
-            except ClickhouseError as exc:
-                if exc.code != 785:  # NOTHING_TO_KILL
-                    raise
-
-            tables = list_tables(
-                ctx, database_name=database, table_pattern=table_pattern
-            )
-
+            tables = execute_query(
+                ctx,
+                "SELECT name FROM system.tables WHERE database = {db:String} AND startsWith(name, {prefix:String})",
+                parameters={"db": database, "prefix": base_name},
+                format_="JSON",
+            )["data"]
             for table_info in tables:
                 table_name = table_info["name"]
-
-                if not table_name.startswith(base_name + "_"):
+                match = UNIQUE_TABLE_SUFFIX_REGEX.fullmatch(table_name, len(base_name))
+                if not match:
                     continue
-                if match := UNIQUE_TABLE_SUFFIX_REGEX.search(table_name):
-                    table_timestamp_str = match.group(1)
-                    table_timestamp = datetime.strptime(
-                        table_timestamp_str, TIMESTAMP_FORMAT
-                    )
-                    table_timestamp = table_timestamp.replace(tzinfo=timezone.utc)
 
-                    # Delete table if it's older than retention period
-                    if table_timestamp < retention_threshold:
-                        logging.info(
-                            f"Removing old service table: {database}.{table_name}"
-                        )
-                        delete_table(
-                            ctx,
-                            database,
-                            table_name,
-                            shard=table_prefix == config["remote_blobs_table_prefix"],
-                        )
+                try:
+                    kill_process(
+                        ctx,
+                        insert_target=TableRef(database, table_name),
+                        query_kind="Insert",
+                        user=clickhouse_client(ctx).user,
+                        ignore_no_match=True,
+                    )
+                except ClickhouseError as exc:
+                    if exc.code != 785:  # NOTHING_TO_KILL
+                        raise
+
+                timestamp = datetime.strptime(match.group(1), TIMESTAMP_FORMAT)
+                if timestamp.replace(tzinfo=timezone.utc) < retention_threshold:
+                    logging.info(f"Removing old service table: {database}.{table_name}")
+                    delete_table(
+                        ctx,
+                        database,
+                        table_name,
+                        shard=table_prefix == config["remote_blobs_table_prefix"],
+                    )
         except:
             logging.exception(f"Error cleaning up old {table_prefix} tables:")
             raise
