@@ -10,6 +10,7 @@ from ch_tools.chadmin.internal.table_metadata_parser import (
     parse_uuid,
 )
 from ch_tools.common.clickhouse.client.sql import quote_string
+from ch_tools.common.utils import escape_for_file_name
 
 PATTERN_UUID_FROM_METADATA = r"(ATTACH\s+\w+\s+(?:\w+\s+)*UUID\s+')([^']+)('.*)"
 
@@ -93,7 +94,7 @@ class DatabaseMetadata:
 
 
 def db_metadata_path(database_name: str) -> str:
-    return CLICKHOUSE_METADATA_PATH + f"/{database_name}.sql"
+    return CLICKHOUSE_METADATA_PATH + f"/{escape_for_file_name(database_name)}.sql"
 
 
 def parse_database_metadata(database_name: str) -> DatabaseMetadata:

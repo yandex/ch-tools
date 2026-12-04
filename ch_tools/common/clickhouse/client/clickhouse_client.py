@@ -235,17 +235,35 @@ class ClickhouseClient:  # pylint: disable=too-many-instance-attributes
         ``query`` may be ``None`` to perform a connectivity check (used by
         :meth:`ping`); in that case an HTTP GET to the server root is issued.
 
-        Use native placeholders and ``parameters`` for fixed SQL. Pass raw names
-        as Identifier(name), strings for String, and string lists for Array(String).
-        In conditional Jinja clauses, use the bind or bind_identifier filter so
-        only values in the rendered clauses are sent. Use literal or quote_string
-        for grammar positions that require a string literal, and identifier or
-        quote_identifier for positions that require a rendered identifier.
+        Choose how to pass a value according to its SQL position:
 
-        Echo and dry-run print SET statements for explicit parameters. Template
-        filters render their values inline for display. Keep credentials in masked
-        SQL: TCP sends bindings in argv, and HTTP can send them in the URL when
-        a setting conflicts with multipart field names.
+        1. For fixed SQL, use native placeholders and pass raw values separately::
+
+               query("SELECT name FROM {tbl:Identifier} WHERE name = {n:String}",
+                     parameters={"tbl": Identifier("users"), "n": "bob"})
+
+        2. For optional Jinja clauses, bind values where the clause uses them::
+
+               query("SELECT 1 {% if user %}WHERE currentUser() = {{ user|bind }}{% endif %}",
+                     query_args={"user": "bob"})
+
+           With ordinary values, the client sends a String parameter only when
+           the clause is rendered. Use bind_identifier for an object name.
+
+        3. Where the parser requires rendered SQL, quote each operand in place.
+           For example, MOVE PARTITION uses
+           ``TO TABLE {{ db|identifier }}.{{ tbl|identifier }}``.
+           Use literal for a string. The Python equivalents are quote_identifier
+           and quote_string.
+
+        When echo is enabled, explicit parameters appear as SET statements and
+        template values appear inline. Dry-run prints that SQL when echo is enabled.
+
+        Keep credentials in a Query with a masked display and a private execution
+        view. TCP bindings appear in argv and HTTP bindings can appear in the URL.
+        Execute a masked Query directly with no query_args, or pass it as an SQL
+        fragment in query_args (for example, ``FROM {{ source }}``). A masked
+        Query cannot itself serve as the Jinja template.
 
         Retries transient errors using exponential back-off.
         ``retry_max_attempts`` overrides the configured number of attempts for
