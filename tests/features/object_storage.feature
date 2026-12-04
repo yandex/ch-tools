@@ -1013,7 +1013,7 @@ Feature: chadmin object-storage commands
     # Create one old table (older than 1 day) and one recent table (newer than 1 day)
     When we execute query on clickhouse01
     """
-    CREATE TABLE test.local_objects_object_storage_old_11111111_1111_1111_1111_111111111111_20240101_120000 (
+    CREATE TABLE test.local_objects_object_storage_11111111_1111_1111_1111_111111111111_20240101_120000 (
         obj_path String,
         state String,
         obj_size UInt64,
@@ -1022,7 +1022,7 @@ Feature: chadmin object-storage commands
     """
     And we execute query on clickhouse01
     """
-    CREATE TABLE test.local_objects_object_storage_new_22222222_2222_2222_2222_222222222222_20991231_120000 (
+    CREATE TABLE test.local_objects_object_storage_22222222_2222_2222_2222_222222222222_20991231_120000 (
         obj_path String,
         state String,
         obj_size UInt64,
@@ -1039,7 +1039,7 @@ Feature: chadmin object-storage commands
     """
     SELECT count() FROM system.tables
     WHERE database = 'test'
-    AND name = 'local_objects_object_storage_old_11111111_1111_1111_1111_111111111111_20240101_120000'
+    AND name = 'local_objects_object_storage_11111111_1111_1111_1111_111111111111_20240101_120000'
     """
     Then we get response
     """
@@ -1050,7 +1050,7 @@ Feature: chadmin object-storage commands
     """
     SELECT count() FROM system.tables
     WHERE database = 'test'
-    AND name = 'local_objects_object_storage_new_22222222_2222_2222_2222_222222222222_20991231_120000'
+    AND name = 'local_objects_object_storage_22222222_2222_2222_2222_222222222222_20991231_120000'
     """
     Then we get response
     """
