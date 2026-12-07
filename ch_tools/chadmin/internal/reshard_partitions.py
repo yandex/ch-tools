@@ -2,6 +2,7 @@
 
 The operator must keep the partition closed to inserts, mutations and administrative
 changes on both shards for the whole operation, including recovery after a failure.
+Dry runs flush the receiver's diagnostic logs to check current provenance evidence.
 A lost ATTACH response is recoverable while the original parts and the receiver's
 query_log and part_log identify the copy. A partial FETCH or an uncertain DROP
 requires inspection of both shards and the Keeper record in operation_path.
@@ -21,6 +22,7 @@ from kazoo.exceptions import (
     KazooException,
     NodeExistsError,
     NoNodeError,
+    RolledBackError,
 )
 from requests import RequestException
 
@@ -32,6 +34,12 @@ from ch_tools.chadmin.internal.object_storage.part_recovery_source import (
 from ch_tools.chadmin.internal.zookeeper import zk_client
 from ch_tools.common.clickhouse.client import ClickhouseClient, ClickhouseError
 from ch_tools.common.clickhouse.client.clickhouse_client import clickhouse_client
+from ch_tools.common.utils import version_ge
+
+LOG_SETTINGS = (
+    "log_queries=1, log_queries_probability=1, "
+    "log_queries_min_query_duration_ms=0, log_queries_min_type='QUERY_FINISH'"
+)
 
 
 class PartitionMoveError(ValueError):
@@ -55,46 +63,78 @@ class Replica:  # pylint: disable=too-many-instance-attributes
     available: int | None
     replica_name: str
     replica_count: int
+    server_version: str
     current: bool
     problem: str
 
 
 @dataclass
 class Operation:
-    """One versioned Keeper record per table and partition, shared by all directions."""
+    """Versioned Keeper claims for the donor and receiver of one partition."""
 
     zk: KazooClient
-    path: str
+    versions: dict[str, int | None]
     state: dict
-    version: int | None
+
+    @property
+    def path(self) -> str:
+        return next(iter(self.versions))
 
     @classmethod
-    def load(cls, zk: KazooClient, key: str) -> "Operation":
-        try:
-            raw, stat = zk.get(key)
-        except NoNodeError:
-            return cls(zk, key, {}, None)
-        state = json.loads(raw)
-        if (
-            not isinstance(state, dict)
-            or state.get("phase") not in ("copying", "dropping", "done")
-            or not all(
-                isinstance(state.get(field), str) and state[field]
-                for field in ("token", "snapshot", "source_host", "destination_host")
+    def load(cls, zk: KazooClient, *keys: str) -> "Operation":
+        versions: dict[str, int | None] = {}
+        states: list[dict] = []
+        for key in keys:
+            try:
+                raw, stat = zk.get(key)
+            except NoNodeError:
+                versions[key] = None
+                states.append({})
+                continue
+            versions[key] = stat.version
+            state = json.loads(raw)
+            if (
+                not isinstance(state, dict)
+                or state.get("phase") not in ("prepared", "copying", "dropping", "done")
+                or not all(
+                    isinstance(state.get(field), str) and state[field]
+                    for field in (
+                        "token",
+                        "snapshot",
+                        "source_host",
+                        "destination_host",
+                        "from",
+                        "to",
+                    )
+                )
+            ):
+                raise PartitionMoveError(f"Unrecognized partition move record at {key}")
+            states.append(state if state["phase"] != "done" else {})
+        if any(state != states[0] for state in states):
+            raise PartitionMoveError(
+                "A shard is already reserved by another partition move"
             )
-        ):
-            raise PartitionMoveError(f"Unrecognized partition move record at {key}")
-        return cls(zk, key, state, stat.version)
+        return cls(zk, versions, states[0])
 
-    def save(self, phase: str) -> bytes:
+    def save(self, phase: str) -> None:
         self.state["phase"] = phase
         raw = json.dumps(self.state).encode()
-        if self.version is None:
-            self.zk.create(self.path, raw, makepath=True)
-            self.version = 0
-        else:
-            self.version = self.zk.set(self.path, raw, version=self.version).version
-        return raw
+        if None in self.versions.values():
+            self.zk.ensure_path(self.path.rsplit("/", 1)[0])
+        # Claim both endpoints atomically, including for overlapping cluster aliases.
+        txn = self.zk.transaction()
+        for key, version in self.versions.items():
+            if version is None:
+                txn.create(key, raw)
+            else:
+                txn.set_data(key, raw, version=version)
+        results = txn.commit()
+        errors = [r for r in results if isinstance(r, Exception)]
+        if errors:
+            raise next(
+                (e for e in errors if not isinstance(e, RolledBackError)), errors[0]
+            )
+        self.versions = {k: 0 if v is None else v + 1 for k, v in self.versions.items()}
 
 
 class PartitionMove:
@@ -130,7 +170,7 @@ class PartitionMove:
 
     def inspect(self, cluster: str, shard: int, host: str, port: int) -> Replica:
         tables = self.read(
-            "SELECT uuid, engine, engine_full, create_table_query, storage_policy, "
+            "SELECT uuid, engine, engine_full, create_table_query, storage_policy, version() AS server_version, "
             f"hex(sipHash128(create_table_query)) AS definition_hash FROM system.tables WHERE {self.table_filter} "
             "SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 0",
             host,
@@ -144,13 +184,15 @@ class PartitionMove:
         # codecs, defaults and table settings byte-for-byte in the canonical DDL.
         schema = meta["create_table_query"]
         engine = meta["engine_full"]
-        if schema.endswith(" ENGINE = " + engine):
-            schema = schema[: -len(engine)] + re.sub(
+        clause = " ENGINE = " + engine
+        if schema.count(clause) == 1:
+            normalized_engine = re.sub(
                 r"^ReplicatedMergeTree\('(?:\\.|[^'\\])*', '(?:\\.|[^'\\])*'\)",
                 "ReplicatedMergeTree",
                 engine,
                 count=1,
             )
+            schema = schema.replace(clause, " ENGINE = " + normalized_engine, 1)
         (replica,) = self.read(
             "SELECT replica_name, zookeeper_name, zookeeper_path, total_replicas, active_replicas, "
             "NOT is_readonly AND NOT is_session_expired AND NOT future_parts AND NOT parts_to_check "
@@ -221,6 +263,7 @@ class PartitionMove:
             ),
             replica["replica_name"],
             replica["total_replicas"],
+            meta["server_version"],
             bool(replica["current"]) and caught_up,
             problem,
         )
@@ -282,6 +325,31 @@ class PartitionMove:
             )
         self.verify_origin(dest, target, token)
 
+    def flush_provenance_logs(self, dest: Replica) -> None:
+        if version_ge(dest.server_version, "25.2"):
+            self.execute(dest.host, "SYSTEM FLUSH LOGS query_log")
+            self.execute(dest.host, "SYSTEM FLUSH LOGS part_log")
+        else:
+            self.execute(dest.host, "SYSTEM FLUSH LOGS")
+
+    def check_provenance_logs(self, dest: Replica) -> None:
+        token = quote_string("chadmin-probe-" + uuid4().hex)
+        self.read(f"SELECT 1 SETTINGS log_comment={token}, {LOG_SETTINGS}", dest.host)
+        # Newer servers log the query_log part created by this flush. Older
+        # servers exclude system tables, so require a NewPart from this uptime.
+        self.flush_provenance_logs(dest)
+        events = self.read(
+            "SELECT query_id, table_uuid, part_name FROM system.part_log WHERE event_type = 'NewPart' AND error = 0 "
+            "AND event_time_microseconds >= now64(6) - toIntervalSecond(uptime()) AND EXISTS ("
+            "SELECT 1 FROM system.query_log WHERE type = 'QueryFinish' AND query_kind = 'Select' AND query_id != '' "
+            f"AND log_comment = {token} LIMIT 1) LIMIT 1",
+            dest.host,
+        )
+        if not events:
+            raise PartitionMoveError(
+                "Destination query_log and part_log must record fresh provenance events"
+            )
+
     def check_files(self, dest: Replica) -> None:
         result = self.read(f"CHECK TABLE {self.table.sql} {self.partition}", dest.host)
         if not result or any(
@@ -322,8 +390,7 @@ class PartitionMove:
         self.execute(
             dest.host,
             f"ALTER TABLE {self.table.sql} ATTACH {self.partition} "
-            f"SETTINGS log_comment={quote_string(token)}, log_queries=1, log_queries_probability=1, "
-            "log_queries_min_query_duration_ms=0, log_queries_min_type='QUERY_FINISH'",
+            f"SETTINGS log_comment={quote_string(token)}, {LOG_SETTINGS}",
         )
 
     def transfer(
@@ -349,7 +416,11 @@ class PartitionMove:
             ]
         )
         state = operation.state
-        if operation.version is None or state["phase"] == "done":
+        if state and (state["snapshot"] != identity or state["phase"] == "dropping"):
+            raise PartitionMoveError(
+                f"Unfinished operation at {operation.path} has an uncertain DROP or a different snapshot"
+            )
+        if not state or state["phase"] == "prepared":
             if target:
                 raise PartitionMoveError(
                     "Destination partition already exists with unknown origin"
@@ -365,42 +436,37 @@ class PartitionMove:
                 raise PartitionMoveError(
                     "Insufficient or unknown available space on the destination"
                 )
-            if not dry_run:
-                self.execute(dest.host, "SYSTEM FLUSH LOGS query_log, part_log")
-            self.read(
-                "SELECT query_id, log_comment FROM system.query_log LIMIT 0", dest.host
-            )
-            self.read(
-                "SELECT query_id, table_uuid, part_name FROM system.part_log LIMIT 0",
-                dest.host,
-            )
+            self.check_provenance_logs(dest)
             if dry_run:
                 return "ready"
-            operation.state = {
-                "snapshot": identity,
-                "token": "chadmin-reshard-" + uuid4().hex,
-                "table": self.table.display,
-                "partition_id": self.partition_id,
-                "from": source.path,
-                "to": dest.path,
-                "source_host": source.host,
-                "destination_host": dest.host,
-            }
-            raw = operation.save("copying")
+            if not state:
+                operation.state = {
+                    "snapshot": identity,
+                    "token": "chadmin-reshard-" + uuid4().hex,
+                    "table": self.table.display,
+                    "partition_id": self.partition_id,
+                    "from": source.path,
+                    "to": dest.path,
+                    "source_host": source.host,
+                    "destination_host": dest.host,
+                }
+                operation.save("prepared")
+            raw = json.dumps(operation.state).encode()
             for host in (source.host, dest.host):
                 self.check_keeper(host, operation.path, raw)
+            # No worker may issue FETCH until it wins this versioned transition.
+            operation.save("copying")
             self.copy(source, dest, original, operation.state["token"])
-        elif state["phase"] != "copying" or state["snapshot"] != identity or not target:
+        elif not target:
             raise PartitionMoveError(
-                f"Unfinished operation at {operation.path} has an uncertain DROP, a different snapshot or no attached destination"
+                f"Unfinished FETCH or ATTACH at {operation.path} requires inspection"
             )
-        elif dry_run:
-            self.verify_data(dest, target, original, state["token"])
-            return "ready to resume"
 
-        self.execute(dest.host, "SYSTEM FLUSH LOGS query_log, part_log")
+        self.flush_provenance_logs(dest)
         target = self.parts(dest.host)
         self.verify_data(dest, target, original, operation.state["token"])
+        if dry_run:
+            return "ready to resume"
         self.check_files(dest)
         for replicas, expected in ((receivers, target), (donors, original)):
             for replica in replicas:
@@ -487,14 +553,30 @@ def reshard_partition(
     }
     try:
         with zk_client(ctx) as zk:
-            operation = Operation.load(zk, key)
-            status = (
-                operation.state if operation.state.get("phase") == "copying" else {}
-            )
             donors = move.replicas(cluster, from_shard)
             receivers = move.replicas(cluster, to_shard)
-            source = _representative(donors, status.get("source_host"))
-            dest = _representative(receivers, status.get("destination_host"))
+            endpoints = (donors[0].path, receivers[0].path)
+            if endpoints[0] == endpoints[1]:
+                raise PartitionMoveError("The endpoints share a replication path")
+            # Honour unfinished moves written before claims were keyed by replication path.
+            legacy = Operation.load(zk, key)
+            if legacy.state and set(endpoints).intersection(
+                (legacy.state["from"], legacy.state["to"])
+            ):
+                if endpoints != (legacy.state["from"], legacy.state["to"]):
+                    raise PartitionMoveError(
+                        f"A shard is already reserved by the operation at {key}"
+                    )
+                operation = legacy
+            else:
+                keys = [
+                    "/ch-tools/reshard-partitions/" + _digest([path, partition_id])
+                    for path in endpoints
+                ]
+                key = report["operation_path"] = keys[0]
+                operation = Operation.load(zk, *keys)
+            source = _representative(donors, operation.state.get("source_host"))
+            dest = _representative(receivers, operation.state.get("destination_host"))
             original, target = move.parts(source.host), move.parts(dest.host)
             report.update(
                 source=_summary(source, original),
@@ -521,8 +603,6 @@ def reshard_partition(
                         "Incompatible table schema or storage policy"
                     )
                 move.check_idle(replica)
-            if source.path == dest.path:
-                raise PartitionMoveError("The endpoints share a replication path")
             if not original or not any(int(p["rows"]) for p in original):
                 raise PartitionMoveError("Source partition is absent or empty")
             if any(

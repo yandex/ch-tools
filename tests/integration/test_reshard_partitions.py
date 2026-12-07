@@ -14,9 +14,11 @@ import docker
 import pytest
 from click import Command, Context
 from kazoo.client import KazooClient
+from kazoo.exceptions import ConnectionLoss
 from tenacity import Retrying, stop_after_delay, wait_fixed
 
 from ch_tools.chadmin.internal.reshard_partitions import (
+    Operation,
     PartitionMoveError,
     reshard_partition,
 )
@@ -28,6 +30,7 @@ from ch_tools.common.clickhouse.config.clickhouse import ClickhousePort
 @pytest.fixture(scope="module")
 def cluster(
     tmp_path_factory: pytest.TempPathFactory,
+    request: pytest.FixtureRequest,
 ) -> Iterator[tuple[Context, list[str]]]:
     image = "clickhouse/clickhouse-server:" + os.getenv(
         "CLICKHOUSE_VERSION", "26.3.12.3"
@@ -88,9 +91,15 @@ def cluster(
             topology = (
                 f"<shard>{replicas[0]}</shard><shard>{replicas[1]}{replicas[2]}</shard>"
             )
+            part_log = (
+                '<part_log remove="1"/>'
+                if getattr(request, "param", "") == "no_part_log"
+                else "<part_log><flush_interval_milliseconds>600000</flush_interval_milliseconds></part_log>"
+            )
             path: Path = directory / str(node_id) / "config.tmp"
             path.write_text(
-                f"""<clickhouse>{keeper}
+                f"""<clickhouse>{keeper}{part_log}
+                <query_log><flush_interval_milliseconds>600000</flush_interval_milliseconds></query_log>
                 <interserver_http_host>{hosts[node_id-1]}</interserver_http_host>
                 <listen_host replace="1">0.0.0.0</listen_host>
                 <background_schedule_pool_size>16</background_schedule_pool_size>
@@ -122,7 +131,7 @@ def test_move_and_recover(cluster: tuple[Context, list[str]]) -> None:
     for node_id, host in enumerate(hosts, 1):
         shard = 1 if node_id == 1 else 2
         client.query(
-            f"CREATE TABLE t (p UInt32, n UInt32) ENGINE=ReplicatedMergeTree('/test/{shard}/t','r{node_id}') PARTITION BY p ORDER BY tuple()",
+            f"CREATE TABLE t (p UInt32, n UInt32) ENGINE=ReplicatedMergeTree('/test/{shard}/t','r{node_id}') PARTITION BY p ORDER BY tuple() COMMENT 'closed partitions'",
             host=host,
         )
         client.query("SYSTEM STOP MERGES t", host=host)
@@ -145,11 +154,12 @@ def test_move_and_recover(cluster: tuple[Context, list[str]]) -> None:
             for host in hosts[:2]
         ]
 
-    for part in range(1, 7):
+    for part in range(1, 9):
         for n in (10, 20):
             client.query(f"INSERT INTO t VALUES ({part},{n})")
+    # Older ClickHouse versions only record NewPart for user tables.
+    client.query("INSERT INTO t VALUES (0,0)", host=hosts[1])
     client.query("SYSTEM SYNC REPLICA t")
-    client.query("SYSTEM FLUSH LOGS query_log, part_log", host=hosts[1])
 
     plan = move(1, dry=True)
     assert plan["status"] == "ready", plan
@@ -169,6 +179,7 @@ def test_move_and_recover(cluster: tuple[Context, list[str]]) -> None:
             raise ConnectionError("lost ATTACH response")
         return result
 
+    resume_path = move(2, dry=True)["operation_path"]
     for part in (2, 3, 5, 6):
         with (
             patch.object(client, "query", side_effect=interrupt_after_attach),
@@ -179,8 +190,18 @@ def test_move_and_recover(cluster: tuple[Context, list[str]]) -> None:
         run_query("SYSTEM SYNC REPLICA t LIGHTWEIGHT", host=hosts[2])
         assert int(run_query(f"SELECT count() FROM d WHERE p={part}")) == 4
 
-    run_query("SYSTEM FLUSH LOGS query_log, part_log", host=hosts[1])
-    assert move(2, dry=True)["status"] == "ready to resume"
+        if part == 2:
+            raw, _ = ctx.obj["zk_client"].get(resume_path)
+            token = json.loads(raw)["token"]
+            assert (
+                run_query(
+                    f"SELECT count() FROM system.query_log WHERE log_comment='{token}'",
+                    host=hosts[1],
+                )
+                == "0"
+            )
+            assert move(2, dry=True)["status"] == "ready to resume"
+
     assert rows(2) == [2, 2]
     assert move(2)["status"] == "moved"
     assert rows(2) == [0, 2]
@@ -195,17 +216,16 @@ def test_move_and_recover(cluster: tuple[Context, list[str]]) -> None:
     assert rows(6) == [2, 2]
 
     # Two independent retries have verified the same copy. Only one may issue DROP.
-    zk = ctx.obj["zk_client"]
-    save = zk.set
+    save = Operation.save
     barrier = Barrier(2, timeout=20)
 
-    def simultaneous_claim(path: str, value: bytes, version: int) -> object:
-        if json.loads(value)["phase"] == "dropping":
+    def simultaneous_claim(op: Operation, phase: str) -> None:
+        if phase == "dropping":
             barrier.wait()
-        return save(path, value, version=version)
+        save(op, phase)
 
     with (
-        patch.object(zk, "set", side_effect=simultaneous_claim),
+        patch.object(Operation, "save", simultaneous_claim),
         ThreadPoolExecutor(2) as pool,
     ):
         futures = [pool.submit(move, 5) for _ in range(2)]
@@ -213,6 +233,51 @@ def test_move_and_recover(cluster: tuple[Context, list[str]]) -> None:
         assert len(errors) == 1 and "Another worker" in str(errors[0])
         assert [f.result()["status"] for f in futures if not f.exception()] == ["moved"]
     assert rows(5) == [0, 2]
+
+    # A committed reservation with a lost reply precedes the exclusive FETCH claim.
+    def lose_prepared_reply(op: Operation, phase: str) -> None:
+        save(op, phase)
+        if phase == "prepared":
+            raise ConnectionLoss("lost reservation reply")
+
+    with (
+        patch.object(Operation, "save", lose_prepared_reply),
+        pytest.raises(PartitionMoveError, match="lost reservation"),
+    ):
+        move(7)
+    assert rows(7) == [2, 0]
+    plan = move(7, dry=True)
+    assert plan["status"] == "ready"
+    with pytest.raises(PartitionMoveError, match="already reserved"):
+        Operation.load(
+            ctx.obj["zk_client"],
+            plan["operation_path"],
+            plan["operation_path"] + "-unrelated",
+        )
+    assert move(7)["status"] == "moved"
+    assert rows(7) == [0, 2]
+
+    # Reusing a logical table name on disjoint replication paths must not pick up its other reservation.
+    with (
+        patch.object(Operation, "save", lose_prepared_reply),
+        pytest.raises(PartitionMoveError),
+    ):
+        move(8)
+    for node_id, host in enumerate(hosts, 1):
+        shard = 1 if node_id == 1 else 2
+        run_query(
+            f"CREATE TABLE other AS t ENGINE=ReplicatedMergeTree('/other/{shard}/t','r{node_id}') "
+            "PARTITION BY p ORDER BY tuple()",
+            host=host,
+        )
+        run_query("EXCHANGE TABLES t AND other", host=host)
+    run_query("INSERT INTO t VALUES (8,30)")
+    run_query("SYSTEM SYNC REPLICA t")
+    assert move(8)["status"] == "moved"
+    for host in hosts:
+        run_query("EXCHANGE TABLES t AND other", host=host)
+        run_query("SYSTEM SYNC REPLICA t", host=host)
+    assert move(8)["status"] == "moved"
 
     # Replace one destination value while preserving row count.
     for host in hosts[1:]:
@@ -235,7 +300,7 @@ def test_move_and_recover(cluster: tuple[Context, list[str]]) -> None:
         move(4)
     assert rows(4) == [2, 2]
 
-    run_query("ALTER TABLE t ADD COLUMN extra UInt8", host=hosts[1])
+    run_query("ALTER TABLE t MODIFY COMMENT 'different definition'", host=hosts[1])
     plan = move(4, dry=True)
     assert plan["status"] == "blocked" and "Incompatible" in plan["reason"]
     assert plan["source"]["rows"] == plan["destination"]["rows"] == 2
@@ -264,3 +329,34 @@ def test_unsupported_storage(cluster: tuple[Context, list[str]]) -> None:
     assert plan["destination_available_bytes"] is None
     assert plan["source"]["rows"] == 1
     assert ctx.obj["zk_client"].exists(plan["operation_path"]) is None
+
+
+@pytest.mark.parametrize("cluster", ["no_part_log"], indirect=True)
+def test_inactive_part_log(cluster: tuple[Context, list[str]]) -> None:
+    ctx, hosts = cluster
+    client = ctx.obj["chcli"]
+    for host in hosts:
+        client.query(
+            "CREATE TABLE t (p UInt32) ENGINE=ReplicatedMergeTree('/logtest/{shard}/t','{replica}') PARTITION BY p ORDER BY p",
+            host=host,
+        )
+    # A previously enabled part_log can remain queryable after logging is disabled.
+    client.query(
+        "CREATE TABLE system.part_log (query_id String, table_uuid UUID, part_name String, "
+        "database String, table String, event_type String, error UInt16, event_time_microseconds DateTime64(6)) ENGINE=Memory",
+        host=hosts[1],
+    )
+    client.query(
+        "INSERT INTO system.part_log (event_type, event_time_microseconds) VALUES ('NewPart', '2000-01-01 00:00:00')",
+        host=hosts[1],
+    )
+    client.query("INSERT INTO t VALUES (1)")
+    kwargs: dict = dict(
+        cluster="test", table="default.t", from_shard=1, to_shard=2, partition_id="1"
+    )
+    plan = reshard_partition(ctx, **kwargs, dry_run=True)
+    assert plan["status"] == "blocked" and "provenance events" in plan["reason"], plan
+    with pytest.raises(PartitionMoveError, match="provenance events"):
+        reshard_partition(ctx, **kwargs, dry_run=False)
+    assert ctx.obj["zk_client"].exists(plan["operation_path"]) is None
+    assert client.query("SELECT count() FROM t", host=hosts[1]) == "0"
