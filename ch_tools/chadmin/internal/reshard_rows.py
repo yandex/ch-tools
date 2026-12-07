@@ -173,7 +173,7 @@ def _check_visibility(
         ctx,
         f"""SELECT count() AS n FROM {policies}
         WHERE (database IN ('', {quote_string(table.database)}) AND table IN ('', {quote_string(table.table)}))
-           OR (database IN ('', 'system') AND table IN ('', 'tables', 'columns', 'clusters', 'replicas',
+           OR (database IN ('', 'system') AND table IN ('', 'one', 'tables', 'columns', 'clusters', 'replicas',
                'settings', 'row_policies', 'processes', 'parts', 'asynchronous_inserts', 'distribution_queue', 'zookeeper', 'macros'))""",
         settings,
     )
@@ -197,15 +197,23 @@ def _local_tables(
     # Evaluate server identity and Keeper status on the node owning the local table.
     _check_visibility(ctx, table, cluster, settings)
     view = f"""view(SELECT serverUUID() AS server_id, t.engine AS engine,
+        hasToken(normalizeQueryKeepNames(t.create_table_query), 'TTL') AS has_ttl,
         r.zookeeper_name AS keeper, r.zookeeper_path AS path,
         NOT r.is_readonly AND NOT r.is_session_expired AND r.queue_size=0
             AND r.zookeeper_exception='' AS idle,
         r.log_pointer > r.log_max_index AS caught_up, r.log_max_index=0 AS first_entry
-        FROM system.tables AS t LEFT JOIN
+        FROM system.one LEFT JOIN
+            (SELECT toUInt8(0) AS dummy, database, name, engine, create_table_query FROM system.tables
+             WHERE {_predicate(table, 'name')}) AS t USING (dummy)
+        LEFT JOIN
             (SELECT * FROM system.replicas WHERE {_predicate(table)}) AS r
-        ON t.database=r.database AND t.name=r.table
-        WHERE t.database={quote_string(table.database)} AND t.name={quote_string(table.table)})"""
+        ON t.database=r.database AND t.name=r.table)"""
     rows = _rows(ctx, f"SELECT _shard_num AS i, * FROM {_all(cluster, view)}", settings)
+    for row in rows:
+        if not row["engine"]:
+            raise ValueError(
+                f"Missing local table {table.display} on responding endpoint {row['i']} of {cluster}"
+            )
     return {r["i"]: r for r in rows}
 
 
@@ -501,25 +509,29 @@ def _report_target(
             ctx, target.cluster, target.local, replicas, COUNT_ONLY, AVAILABLE_SETTINGS
         )
     except Exception:
-        # Some remote errors abort the entire distributed SELECT. Inspect each
-        # management endpoint independently and verify that it is the intended server.
+        # Some remote errors abort the entire distributed SELECT.
         stats = {}
     for replica in replicas:
         if replica.index in stats:
             detail = f"{stats[replica.index][0]} rows"
         else:
             try:
-                query = f"SELECT serverUUID() AS server_id, count() AS n FROM {target.local.sql} SETTINGS {READ_SETTINGS}"
-                row = execute_query(
-                    ctx,
-                    query,
-                    format_="JSON",
-                    replica=replica.address.rsplit(":", 1)[0],
-                    retry_max_attempts=1,
-                )["data"][0]
+                # Route the matching catalog row to this endpoint's zero-based slot.
+                # Forced pruning keeps errors on other replicas out of this query.
+                slot = f"if(name={quote_string(target.local.table)}, {replica.index - 1}, {replica.index})"
+                catalog = _all(target.cluster, f"system.tables, {slot}")
+                query = f"""SELECT _shard_num AS i, serverUUID() AS server_id, total_rows AS n
+                    FROM {catalog} WHERE {_predicate(target.local, 'name')}
+                    SETTINGS {READ_SETTINGS}, optimize_skip_unused_shards=1, force_optimize_skip_unused_shards=2"""
+                row = execute_query(ctx, query, format_="JSON", retry_max_attempts=1)[
+                    "data"
+                ][0]
+                if row["n"] is None:
+                    raise ValueError("No exact catalog row count")
                 detail = (
                     f"{row['n']} rows"
-                    if row["server_id"] == metadata[replica.index]["server_id"]
+                    if row["i"] == replica.index
+                    and row["server_id"] == metadata[replica.index]["server_id"]
                     else "server identity mismatch"
                 )
             except Exception:
@@ -647,10 +659,22 @@ def _check_receivers(
 ) -> dict[int, dict]:
     target_tables = _local_tables(ctx, target.cluster, target.local, READ_SETTINGS)
     if {r.index for r in targets} != target_tables.keys() or any(
-        not r["engine"].endswith("MergeTree") for r in target_tables.values()
+        r["engine"] not in ("MergeTree", "ReplicatedMergeTree") or r["has_ttl"]
+        for r in target_tables.values()
     ):
-        raise ValueError("Expected a local MergeTree target on every receiving replica")
+        raise ValueError(
+            "Expected a MergeTree or ReplicatedMergeTree target without TTL on every receiving replica"
+        )
     _check_shards(targets, target_tables)
+    direct = [
+        target_tables[r.index]["server_id"]
+        for r in targets
+        if not r.internal_replication
+    ]
+    if len(set(direct)) != len(direct):
+        raise ValueError(
+            "Multiple target endpoints deliver to the same server with internal_replication disabled"
+        )
     _check_replica_groups(
         ctx,
         target.cluster,
@@ -719,16 +743,27 @@ def _claim_target(
     ctx: Context,
     target: Destination,
     replicas: list[Replica],
-    metadata: dict[int, dict],
 ) -> Path:
-    identity = [
-        target.local.database,
-        target.local.table,
-        sorted(r["server_id"] for r in metadata.values()),
-    ]
-    tag = "chadmin-reshard-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    # Different Distributed routes can overlap on the same local table.
+    identity = [target.local.database, target.local.table]
+    tag = (
+        "chadmin-reshard-rows-"
+        + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    )
     marker = Path(get_clickhouse_config(ctx).data_path, "flags", tag)
     marker.parent.mkdir(parents=True, exist_ok=True)
+    for previous in marker.parent.glob("chadmin-reshard-[0-9a-f]*"):
+        try:
+            contents = previous.read_bytes()
+        except FileNotFoundError:
+            continue
+        if contents.endswith(b"\n") and not contents.endswith(
+            f"/{target.local.display}\n".encode()
+        ):
+            continue
+        raise RuntimeError(
+            f"Reconcile the earlier receiver-specific reshard marker {previous} before starting a load"
+        )
     try:
         with marker.open("x", encoding="utf-8") as handle:
             handle.write(f"{target.cluster}/{target.local.display}\n")
@@ -840,7 +875,7 @@ def reshard_rows(
         )
         return
 
-    marker = _claim_target(ctx, target, targets, target_tables)
+    marker = _claim_target(ctx, target, targets)
     try:
         _check_queues(ctx, cluster, distributed, target, marker.name)
         _check_target_replication(ctx, target, target_tables)

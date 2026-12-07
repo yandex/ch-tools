@@ -186,8 +186,8 @@ Feature: Reshard fixed table history through a Distributed target
     done
     test "$copies" = 1
     """
-    And we sleep for 1 seconds
-    And we execute queries on clickhouse02
+    Then background command is still running after 1 second
+    When we execute queries on clickhouse02
     """
     SYSTEM START FETCHES lag_target;
     """
@@ -222,12 +222,18 @@ Feature: Reshard fixed table history through a Distributed target
     """
     chadmin --setting clickhouse.settings.max_rows_to_read 50000 --setting clickhouse.settings.read_overflow_mode break table reshard --mode rows --cluster rows_weighted --table default.limited_source --target-distributed default.limited_route --dry-run
     """
-    Then it fails
+    Then it fails with response contains
+    """
+    TOO_MANY_ROWS
+    """
     When we try to execute command on clickhouse01
     """
     chadmin --setting clickhouse.settings.max_rows_to_read 50000 --setting clickhouse.settings.read_overflow_mode break table reshard --mode rows --cluster rows_weighted --table default.limited_source --target-distributed default.limited_route
     """
-    Then it fails
+    Then it fails with response contains
+    """
+    TOO_MANY_ROWS
+    """
     When we execute query on clickhouse01
     """
     SELECT count(), (SELECT count() FROM limited_source) FROM limited_route
@@ -482,3 +488,59 @@ Feature: Reshard fixed table history through a Distributed target
     """
     0
     """
+
+  Scenario: Reject an incomplete source shard before selecting the responding replica with the table
+    Given we have executed queries on clickhouse01
+    """
+    CREATE TABLE incomplete (id UInt64) ENGINE=ReplicatedMergeTree('/reshard/incomplete', 'one') ORDER BY id;
+    INSERT INTO incomplete VALUES (1);
+    CREATE TABLE incomplete_target (id UInt64) ENGINE=MergeTree ORDER BY id;
+    CREATE TABLE incomplete_route AS incomplete_target ENGINE=Distributed(rows_receiver, default, incomplete_target, id);
+    """
+    When we try to execute command on clickhouse01
+    """
+    chadmin table reshard --mode rows --cluster cluster --table default.incomplete --target-distributed default.incomplete_route
+    """
+    Then it fails with response contains
+    """
+    Missing local table default.incomplete on responding endpoint 2
+    """
+    When we execute query on clickhouse01
+    """
+    SELECT count() FROM incomplete_target
+    """
+    Then we get query response
+    """
+    0
+    """
+
+  Scenario Outline: Reject a target that can transform copied rows during a merge
+    Given we have executed queries on clickhouse01
+    """
+    CREATE TABLE src_<case> (id UInt64, ts DateTime, msg String) ENGINE=MergeTree ORDER BY id;
+    INSERT INTO src_<case> VALUES (1, now(), 'old'), (1, now(), 'new');
+    CREATE TABLE dst_<case> (id UInt64, ts DateTime, msg String <column_ttl>) ENGINE=<engine> ORDER BY id <table_ttl>;
+    CREATE TABLE route_<case> AS src_<case> ENGINE=Distributed(rows_receiver, default, dst_<case>, id);
+    """
+    When we try to execute command on clickhouse01
+    """
+    chadmin table reshard --mode rows --cluster rows_receiver --table default.src_<case> --target-distributed default.route_<case>
+    """
+    Then it fails with response contains
+    """
+    Expected a MergeTree or ReplicatedMergeTree target without TTL
+    """
+    When we execute query on clickhouse01
+    """
+    SELECT count() FROM dst_<case>
+    """
+    Then we get query response
+    """
+    0
+    """
+
+    Examples:
+      | case        | engine             | column_ttl              | table_ttl              |
+      | replacing   | ReplacingMergeTree |                         |                        |
+      | col_expiry  | MergeTree          | TTL ts + INTERVAL 1 DAY |                        |
+      | row_expiry  | MergeTree          |                         | TTL ts + INTERVAL 1 DAY |

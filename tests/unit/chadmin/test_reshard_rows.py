@@ -1,3 +1,4 @@
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
@@ -35,6 +36,7 @@ def test_keeper_aliases_do_not_prove_independent_replication_paths() -> None:
             "keeper": "mirror",
             "path": "/tables/events",
             "engine": "ReplicatedMergeTree",
+            "has_ttl": False,
         }
     }
     with (
@@ -63,7 +65,7 @@ def test_partial_state_keeps_healthy_receiver_when_cluster_query_fails(
 ) -> None:
     target = rows.Destination("new", TableRef("db", "events"), "id")
     replicas = [
-        rows.Replica(1, "one:9000", 2, 1, False),
+        rows.Replica(1, "one:19000", 2, 1, False),
         rows.Replica(2, "two:9000", 1, 2, False),
     ]
     metadata = {1: {"server_id": "one"}, 2: {"server_id": "two"}}
@@ -72,12 +74,69 @@ def test_partial_state_keeps_healthy_receiver_when_cluster_query_fails(
         patch.object(
             rows,
             "execute_query",
-            side_effect=[{"data": [{"server_id": "one", "n": "8"}]}, TimeoutError()],
+            side_effect=[
+                {"data": [{"i": 1, "server_id": "one", "n": "8"}]},
+                TimeoutError(),
+            ],
         ) as query,
     ):
         rows._report_target(Mock(), target, replicas, metadata)
-    assert [call.kwargs["replica"] for call in query.call_args_list] == ["one", "two"]
+    for index, call in enumerate(query.call_args_list, 1):
+        assert (
+            f"clusterAllReplicas('new', system.tables, if(name='events', {index - 1}, {index}))"
+            in call.args[1]
+        )
+        assert "force_optimize_skip_unused_shards=2" in call.args[1]
+        assert "replica" not in call.kwargs
     assert capsys.readouterr().err.splitlines() == [
-        "Target shard 1 (one:9000): 8 rows",
+        "Target shard 1 (one:19000): 8 rows",
         "Target shard 2 (two:9000): unavailable",
     ]
+
+
+def test_direct_target_replica_aliases_cannot_receive_twice() -> None:
+    target = rows.Destination("new", TableRef("db", "dst"), "id")
+    replicas = [
+        rows.Replica(1, host, 1, i, False)
+        for i, host in enumerate(("one:9000", "alias:9000"), 1)
+    ]
+    table = {"server_id": "one", "path": "", "engine": "MergeTree", "has_ttl": False}
+    with (
+        patch.object(rows, "_local_tables", return_value={1: table, 2: table}),
+        pytest.raises(ValueError, match="same server"),
+    ):
+        rows._check_receivers(Mock(), TableRef("db", "src"), {}, target, replicas)
+
+
+def test_overlapping_routes_share_a_recovery_marker(tmp_path: Path) -> None:
+    local = TableRef("db", "dst")
+    one = rows.Replica(1, "one:9000", 1, 1, False)
+    two = rows.Replica(2, "two:9000", 1, 2, False)
+    with (
+        patch.object(
+            rows, "get_clickhouse_config", return_value=Mock(data_path=tmp_path)
+        ),
+        patch.object(rows, "_require_empty"),
+    ):
+        marker = rows._claim_target(
+            Mock(), rows.Destination("both", local, "id"), [one, two]
+        )
+        with pytest.raises(RuntimeError, match="earlier delivery is unconfirmed"):
+            rows._claim_target(Mock(), rows.Destination("subset", local, "id"), [two])
+    assert marker.exists()
+
+
+def test_unresolved_older_marker_blocks_only_its_destination(tmp_path: Path) -> None:
+    flags = tmp_path / "flags"
+    flags.mkdir()
+    (flags / ("chadmin-reshard-" + "a" * 64)).write_text("old/db.dst\n")
+    with patch.object(
+        rows, "get_clickhouse_config", return_value=Mock(data_path=tmp_path)
+    ):
+        with pytest.raises(RuntimeError, match="earlier receiver-specific"):
+            rows._claim_target(
+                Mock(), rows.Destination("new", TableRef("db", "dst"), "id"), []
+            )
+        assert rows._claim_target(
+            Mock(), rows.Destination("new", TableRef("db", "elsewhere"), "id"), []
+        ).exists()

@@ -84,7 +84,8 @@ def reshard_command(
 ) -> None:
     """Copy fixed history through the destination's Distributed engine.
 
-    Keep history, schemas and topology fixed. Use a new target and stop all other
+    Keep history, schemas and topology fixed. Use a new MergeTree or
+    ReplicatedMergeTree target without TTL and stop all other
     writers, including materialized views. Drain pending inserts on every ingress
     node before starting, including external or offline nodes. The command checks
     the coordinator, reachable source nodes and all destination nodes.
@@ -92,7 +93,8 @@ def reshard_command(
     Shards commit independently and a failed copy can leave partial data.
     Run with visibility of all rows, policies, active queries and insert queues.
     Use the same chadmin host for retries. Each load creates a marker in the
-    ClickHouse data directory under flags. An interrupted or unverified load
+    ClickHouse data directory under flags for the destination database and table
+    name across all routes from this host. An interrupted or unverified load
     keeps its marker. Reconcile tagged queries, queues and stored rows before
     clearing it and retrying against an empty target.
     """

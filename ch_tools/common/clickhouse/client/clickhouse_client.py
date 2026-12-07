@@ -137,6 +137,7 @@ class ClickhouseClient:  # pylint: disable=too-many-instance-attributes
         format_: Optional[str],
         host: str,
         port: ClickhousePort,
+        timeout: int,
     ) -> Any:
         """Run the client with credentials in private configuration properties."""
         if not query:
@@ -165,7 +166,7 @@ class ClickhouseClient:  # pylint: disable=too-many-instance-attributes
             ) as proc:
                 try:
                     stdout, _stderr = proc.communicate(
-                        input=query.for_execute().encode()
+                        input=query.for_execute().encode(), timeout=timeout
                     )
                 except BaseException:
                     while True:
@@ -307,7 +308,7 @@ class ClickhouseClient:  # pylint: disable=too-many-instance-attributes
                 host,
                 port,
             )
-        return self._execute_tcp(query, format_, host, port)
+        return self._execute_tcp(query, format_, host, port, timeout)
 
     def query_json_data(
         self: Self,
