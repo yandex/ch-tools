@@ -1,7 +1,8 @@
 Feature: Reshard fixed table history through a Distributed target
 
   Background:
-    Given a working clickhouse on clickhouse01
+    Given a working s3
+    And a working clickhouse on clickhouse01
     And a working clickhouse on clickhouse02
 
   Scenario: Forecast unequal weights, select a current replica and copy the history once
