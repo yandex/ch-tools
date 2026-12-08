@@ -11,12 +11,12 @@ from ch_tools.chadmin.cli.partition_group import (
 from ch_tools.common.clickhouse.client.clickhouse_client import ClickhouseClient
 
 
-def render_partitions_query(**kwargs: Any) -> str:
+def render_partitions_query(database: str = "", table: str = "", **kwargs: Any) -> str:
     """
     Render the query that get_partitions would have executed.
     """
     with patch("ch_tools.chadmin.cli.partition_group.execute_query") as execute_query:
-        get_partitions(MagicMock(), None, None, **kwargs)
+        get_partitions(MagicMock(), database, table, **kwargs)
 
     _, query = execute_query.call_args.args
     client = MagicMock()
@@ -249,3 +249,13 @@ def test_detached_partitions_are_filtered_by_size() -> None:
 
     assert "sum(bytes_on_disk) >= 1024" in query
     assert "sum(bytes_on_disk) <= 4096" in query
+
+
+def test_catalog_lookup_preserves_cli_pattern_behavior() -> None:
+    names = dict(database="db_name", table="a,b%")
+    query = render_partitions_query(**names, exact_table=True)
+    assert "WHERE database = 'db_name'" in query
+    assert "AND table = 'a,b%'" in query
+    query = render_partitions_query(**names)
+    assert "WHERE database LIKE 'db_name'" in query
+    assert "AND table IN ('a','b%')" in query

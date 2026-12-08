@@ -284,7 +284,8 @@ def test_lost_drop_response_does_not_delete_replacement_part(
 
     def execute(query: str, **kwargs: Any) -> None:
         assert "retry_max_attempts" not in kwargs["query_args"]
-        if "'1_1_1_0'" in query:
+        assert "DROP DETACHED PART" in query
+        if kwargs["query_args"]["part"] == "1_1_1_0":
             if server_state["replacement_exists"]:
                 server_state["replacement_exists"] = False
                 return
@@ -310,7 +311,7 @@ def test_lost_drop_response_does_not_delete_replacement_part(
     assert result.exit_code == 1
     assert server_state["replacement_exists"]
     assert execute_mock.call_count == 2
-    assert "'2_2_2_0'" in execute_mock.call_args.kwargs["query"]
+    assert execute_mock.call_args.kwargs["query_args"]["part"] == "2_2_2_0"
     operations["logging.info"].assert_called_with(
         "Detached parts cleanup{}: processed={}, skipped={}, failed={}", "", 1, 0, 1
     )
