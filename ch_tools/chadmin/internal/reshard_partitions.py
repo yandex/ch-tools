@@ -27,13 +27,12 @@ from kazoo.exceptions import (
 from requests import RequestException
 
 from ch_tools.chadmin.internal.object_storage.part_recovery_source import (
-    TableRef,
     parse_qualified_table,
-    quote_string,
 )
 from ch_tools.chadmin.internal.zookeeper import zk_client
 from ch_tools.common.clickhouse.client import ClickhouseClient, ClickhouseError
 from ch_tools.common.clickhouse.client.clickhouse_client import clickhouse_client
+from ch_tools.common.clickhouse.client.sql import TableRef, quote_string
 from ch_tools.common.utils import version_ge
 
 LOG_SETTINGS = (

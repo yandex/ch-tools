@@ -6,7 +6,6 @@ from click import Context
 
 from ch_tools.chadmin.internal.object_storage.part_recovery_source import (
     parse_qualified_table,
-    quote_string,
 )
 from ch_tools.chadmin.internal.reshard_partitions import (
     Operation,
@@ -18,6 +17,7 @@ from ch_tools.chadmin.internal.reshard_partitions import (
 )
 from ch_tools.chadmin.internal.zookeeper import zk_client
 from ch_tools.common.clickhouse.client.clickhouse_client import clickhouse_client
+from ch_tools.common.clickhouse.client.sql import quote_string
 
 
 @dataclass(frozen=True)
