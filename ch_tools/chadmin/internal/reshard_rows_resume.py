@@ -90,7 +90,7 @@ class Publication:
             meta = metadata[replica.index]
             info = _read(
                 ctx,
-                f"SELECT serverUUID() AS server_id, uuid, engine_full, (SELECT engine FROM system.databases "
+                f"SELECT serverUUID() AS server_id, uuid, (SELECT engine FROM system.databases "
                 f"WHERE name={quote_string(target.local.database)}) AS db_engine FROM system.tables "
                 f"WHERE {rows.predicate(target.local, 'name')}",
                 host,
@@ -209,7 +209,8 @@ class Publication:
                     )
                 _ddl(
                     self.ctx,
-                    f"ALTER TABLE {self.target.local.sql} REPLACE PARTITION ID {pid} FROM {stage.sql} SETTINGS alter_sync=2",
+                    f"ALTER TABLE {self.target.local.sql} REPLACE PARTITION ID {pid} FROM {stage.sql} "
+                    f"SETTINGS alter_sync=2, log_comment={quote_string(self.tag)}",
                     host,
                     self.tag,
                 )
