@@ -105,7 +105,11 @@ def test_move_and_recover(cluster: tuple[Context, list[str]]) -> None:
         "ALTER TABLE t DROP PARTITION ID '6' SETTINGS alter_sync=2", host=hosts[1]
     )
     run_query("ALTER TABLE t FETCH PARTITION ID '6' FROM '/test/1/t'", host=hosts[1])
-    run_query("ALTER TABLE t ATTACH PARTITION ID '6'", host=hosts[1])
+    run_query(
+        "ALTER TABLE t ATTACH PARTITION ID '6' SETTINGS alter_sync=2", host=hosts[1]
+    )
+    for host in hosts[1:]:
+        run_query("SYSTEM SYNC REPLICA t LIGHTWEIGHT", host=host)
     with pytest.raises(PartitionMoveError, match="Cannot prove"):
         move(6)
     assert rows(6) == [2, 2]
@@ -191,6 +195,8 @@ def test_move_and_recover(cluster: tuple[Context, list[str]]) -> None:
 
     for n in (10, 20):
         run_query(f"INSERT INTO t VALUES (4,{n})", host=hosts[1])
+    for host in hosts[1:]:
+        run_query("SYSTEM SYNC REPLICA t LIGHTWEIGHT", host=host)
     with pytest.raises(PartitionMoveError, match="unknown origin"):
         move(4)
     assert rows(4) == [2, 2]
