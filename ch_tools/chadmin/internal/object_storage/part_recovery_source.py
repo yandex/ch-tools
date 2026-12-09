@@ -74,7 +74,8 @@ class RecoverySource:
 
 def quote_identifier(value: str) -> str:
     """Quote a ClickHouse identifier."""
-    return f"`{value.replace('`', '``')}`"
+    escaped = value.replace("\\", "\\\\").replace("`", "``")
+    return f"`{escaped}`"
 
 
 def quote_string(value: str) -> str:

@@ -101,6 +101,13 @@ def step_background_command_fail_response_contains(context: ContextT) -> None:
     step_command_fail_response_contains(context)
 
 
+@then("background command is still running after {seconds:d} second")
+def step_background_command_pending(context: ContextT, seconds: int) -> None:
+    thread = context.background_command_thread
+    thread.join(timeout=seconds)
+    assert thread.is_alive(), "Background command finished while replication was paused"
+
+
 @then("background command completes successfully")
 def step_background_command_completes_successfully(context: ContextT) -> None:
     _wait_background_command(context)
