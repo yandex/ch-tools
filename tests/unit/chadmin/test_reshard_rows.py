@@ -4,11 +4,8 @@ from unittest.mock import Mock, patch
 import pytest
 
 from ch_tools.chadmin.internal import reshard_rows_common as rows
-from ch_tools.chadmin.internal.object_storage.part_recovery_source import (
-    TableRef,
-    quote_identifier,
-)
 from ch_tools.chadmin.internal.reshard_rows import _validate_key
+from ch_tools.common.clickhouse.client.sql import TableRef, quote_identifier
 
 
 def test_distributed_metadata_preserves_nested_key_and_storage_policy() -> None:

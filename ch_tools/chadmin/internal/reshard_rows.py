@@ -8,11 +8,10 @@ from click import Context, echo
 from ch_tools.chadmin.internal import reshard_rows_common as shared
 from ch_tools.chadmin.internal.object_storage.part_recovery_source import (
     parse_qualified_table,
-    quote_identifier,
-    quote_string,
 )
 from ch_tools.chadmin.internal.reshard_rows_resume import copy_partitions
 from ch_tools.chadmin.internal.utils import execute_query
+from ch_tools.common.clickhouse.client.sql import quote_identifier, quote_string
 
 
 def _validate_key(expression: str) -> None:

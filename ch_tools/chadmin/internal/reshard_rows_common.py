@@ -14,12 +14,12 @@ from typing import Optional
 from click import Context, echo
 from tenacity import Retrying, retry_if_exception_type, stop_after_delay, wait_fixed
 
-from ch_tools.chadmin.internal.object_storage.part_recovery_source import (
+from ch_tools.chadmin.internal.utils import execute_query, replace_macros
+from ch_tools.common.clickhouse.client.sql import (
     TableRef,
     quote_identifier,
     quote_string,
 )
-from ch_tools.chadmin.internal.utils import execute_query, replace_macros
 from ch_tools.common.clickhouse.config import get_clickhouse_config
 
 # Put settings in SQL so they also apply when chadmin uses clickhouse-client.

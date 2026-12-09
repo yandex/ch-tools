@@ -29,9 +29,8 @@ from ch_tools.chadmin.internal.object_storage.s3_object_metadata import (
 from ch_tools.chadmin.internal.process import kill_process
 from ch_tools.chadmin.internal.system import match_ch_backup_version, match_ch_version
 from ch_tools.chadmin.internal.table import (
-    delete_table_by_full_name,
+    delete_table,
     get_table,
-    list_tables,
     table_exists,
 )
 from ch_tools.chadmin.internal.utils import (
@@ -53,8 +52,10 @@ from ch_tools.common.clickhouse.client.clickhouse_client import (
     clickhouse_client,
 )
 from ch_tools.common.clickhouse.client.error import ClickhouseError
+from ch_tools.common.clickhouse.client.parameters import table_ref_parameters
 from ch_tools.common.clickhouse.client.query import Query
 from ch_tools.common.clickhouse.client.query_output_format import OutputFormat
+from ch_tools.common.clickhouse.client.sql import TableRef, quote_string
 from ch_tools.common.clickhouse.config.storage_configuration import S3DiskConfiguration
 from ch_tools.common.clickhouse.replicas import (
     check_cluster_for_decommissioned_hosts,
@@ -73,7 +74,7 @@ DEFAULT_GUARD_INTERVAL = "24h"
 # corresponds to chunk size in s3_cleanup
 KEYS_BATCH_SIZE = 1000
 REMOTE_DATA_PATHS_TABLE = "system.remote_data_paths"
-ZOOKEEPER_ARGS = "('{replica_zk_prefix}/{{shard}}/{table_name}', '{{replica}}')"
+
 
 # Patterns for identifying unique service tables (with UUID and timestamp)
 UNIQUE_TABLE_UUID_PATTERN = (
@@ -185,7 +186,8 @@ def clean(
         )
         listing_size_in_bucket = int(
             ch_client.query_json_data_first_row(
-                query=f"SELECT sum(obj_size) FROM {remote_blobs_table}",
+                query="SELECT sum(obj_size) FROM {db:Identifier}.{tbl:Identifier}",
+                parameters=table_ref_parameters(remote_blobs_table),
                 compact=True,
             )[0]
         )
@@ -258,17 +260,13 @@ def get_object_storage_space_usage(
     database = config["database"]
     table = f"{config['space_usage_table_prefix']}{disk_conf.name}"
 
-    # Table is replicated
-    if scope == Scope.SHARD:
-        scope = Scope.HOST
-    elif scope == Scope.CLUSTER:
+    if scope == Scope.CLUSTER:
         check_cluster_for_decommissioned_hosts(ctx, cluster_name)
         assert_equal_table_schema_on_cluster(ctx, database, table, cluster_name)
-
-    full_name = f"{database}.{table}"
-    space_usage_table = get_table_function_for_scope(
-        ctx, full_name, scope, cluster_name
-    )
+        space_usage_table = f"cluster({quote_string(cluster_name)}, {quote_string(database)}, {quote_string(table)})"
+    else:
+        # One local replica suffices for shard scope.
+        space_usage_table = TableRef(database, table).sql
 
     parts_usage_query = Query(
         f"SELECT toString(replica) replicas, state, size FROM {space_usage_table} ORDER BY replica, state SETTINGS skip_unavailable_shards=0"
@@ -411,63 +409,61 @@ def _cleanup_old_service_tables_and_queries(ctx: Context) -> None:
     for table_prefix in table_prefixes:
         try:
             base_name = f"{table_prefix}{disk_conf.name}"
-            table_pattern = f"{base_name}_%"
-
-            try:
-                kill_process(
-                    ctx,
-                    query_template=f"INSERT INTO%{table_pattern}",
-                    query_kind="Insert",
-                    user=clickhouse_client(ctx).user,
-                )
-            except ClickhouseError as exc:
-                # No stale INSERT is the normal case between cleanup runs.
-                if exc.code != 785:  # NOTHING_TO_KILL
-                    raise
-
-            tables = list_tables(
-                ctx, database_name=database, table_pattern=table_pattern
-            )
-
+            tables = execute_query(
+                ctx,
+                "SELECT name FROM system.tables WHERE database = {db:String} AND startsWith(name, {prefix:String})",
+                parameters={"db": database, "prefix": base_name},
+                format_="JSON",
+            )["data"]
             for table_info in tables:
                 table_name = table_info["name"]
+                match = UNIQUE_TABLE_SUFFIX_REGEX.fullmatch(table_name, len(base_name))
+                if not match:
+                    continue
 
-                if match := UNIQUE_TABLE_SUFFIX_REGEX.search(table_name):
-                    table_timestamp_str = match.group(1)
-                    table_timestamp = datetime.strptime(
-                        table_timestamp_str, TIMESTAMP_FORMAT
+                try:
+                    kill_process(
+                        ctx,
+                        insert_target=TableRef(database, table_name),
+                        query_kind="Insert",
+                        user=clickhouse_client(ctx).user,
+                        ignore_no_match=True,
                     )
-                    table_timestamp = table_timestamp.replace(tzinfo=timezone.utc)
+                except ClickhouseError as exc:
+                    if exc.code != 785:  # NOTHING_TO_KILL
+                        raise
 
-                    # Delete table if it's older than retention period
-                    if table_timestamp < retention_threshold:
-                        full_table_name = f"{database}.{table_name}"
-                        logging.info(f"Removing old service table: {full_table_name}")
-
-                        if table_prefix == config["remote_blobs_table_prefix"]:
-                            delete_table_by_full_name(ctx, full_table_name, shard=True)
-                        else:
-                            delete_table_by_full_name(ctx, full_table_name)
+                timestamp = datetime.strptime(match.group(1), TIMESTAMP_FORMAT)
+                if timestamp.replace(tzinfo=timezone.utc) < retention_threshold:
+                    logging.info(f"Removing old service table: {database}.{table_name}")
+                    delete_table(
+                        ctx,
+                        database,
+                        table_name,
+                        shard=table_prefix == config["remote_blobs_table_prefix"],
+                    )
         except:
             logging.exception(f"Error cleaning up old {table_prefix} tables:")
             raise
 
 
-def _get_table_name(ctx: Context, table_prefix: str, unique_name: bool = False) -> str:
+def _get_table_name(
+    ctx: Context, table_prefix: str, unique_name: bool = False
+) -> TableRef:
     """
     Generates table name with UUID+timestamp if unique_name=True.
     """
     disk_conf: S3DiskConfiguration = ctx.obj["disk_configuration"]
     config = ctx.obj["config"]["object_storage"]["space_usage"]
 
-    base_name = f"{config['database']}.{table_prefix}{disk_conf.name}"
+    base_name = f"{table_prefix}{disk_conf.name}"
 
     if not unique_name:
-        return base_name
+        return TableRef(config["database"], base_name)
 
     table_uuid = str(uuid.uuid4()).replace("-", "_")
     timestamp = datetime.now(timezone.utc).strftime(TIMESTAMP_FORMAT)
-    return f"{base_name}_{table_uuid}_{timestamp}"
+    return TableRef(config["database"], f"{base_name}_{table_uuid}_{timestamp}")
 
 
 @contextmanager
@@ -480,7 +476,7 @@ def _get_blobs_tables(
     keep_table: bool = True,
     use_saved: bool = False,
     ignore_missing_cloud_storage_backups: bool = False,
-) -> Generator[Tuple[str, str, str], None, None]:
+) -> Generator[Tuple[TableRef, TableRef, TableRef], None, None]:
     """
     Returns tuple: (remote_blobs_table, local_blobs_table, orphaned_blobs_table)
     Manages cloud storage backups automatically.
@@ -513,7 +509,7 @@ def _local_blobs_table(
     keep_table: bool = True,
     use_saved: bool = False,
     ignore_missing_cloud_storage_backups: bool = False,
-) -> Generator[str, None, None]:
+) -> Generator[TableRef, None, None]:
     """
     Context manager for creating and managing the local_blobs table.
     """
@@ -526,10 +522,10 @@ def _local_blobs_table(
 
     try:
         if use_saved:
-            table_name_only = local_blobs_table.split(".")[1]
+            table_name_only = local_blobs_table.table
             if not table_exists(ctx, config["database"], table_name_only):
                 raise RuntimeError(
-                    f"Can't use saved {local_blobs_table} because it does not exist"
+                    f"Can't use saved {local_blobs_table.display} because it does not exist"
                 )
         else:
             _create_local_blobs_table(
@@ -543,15 +539,16 @@ def _local_blobs_table(
                 ctx, REMOTE_DATA_PATHS_TABLE, Scope.SHARD, cluster_name=None
             )
 
-            local_blobs_query = _get_fill_local_blobs_table_query(
-                ctx, local_blobs_table, remote_data_paths_table, disk_conf.name
-            )
+            local_blobs_query = _get_fill_local_blobs_table_query()
 
             timeout = config["antijoin_timeout"]
             query_settings = {"receive_timeout": timeout, "max_execution_time": 0}
             execute_query(
                 ctx,
                 local_blobs_query,
+                remote_data_paths_table=remote_data_paths_table,
+                parameters=table_ref_parameters(local_blobs_table),
+                disk_name=disk_conf.name,
                 timeout=timeout,
                 settings=query_settings,
             )
@@ -562,12 +559,12 @@ def _local_blobs_table(
         yield local_blobs_table
     finally:
         if not keep_table:
-            delete_table_by_full_name(ctx, local_blobs_table)
+            delete_table(ctx, local_blobs_table.database, local_blobs_table.table)
 
 
 def _insert_missing_s3_backups_blobs(
     ctx: Context,
-    local_blobs_table: str,
+    local_blobs_table: TableRef,
     disk_conf: S3DiskConfiguration,
 ) -> None:
     """
@@ -706,12 +703,12 @@ def _missing_backups_named_pipe(
 @contextmanager
 def _orphaned_blobs_table(
     ctx: Context,
-    local_blobs_table: str,
-    remote_blobs_table: str,
+    local_blobs_table: TableRef,
+    remote_blobs_table: TableRef,
     unique_name: bool = True,
     keep_table: bool = True,
     use_saved: bool = False,
-) -> Generator[str, None, None]:
+) -> Generator[TableRef, None, None]:
     """
     Context manager for creating and managing the orphaned_blobs table.
     """
@@ -723,10 +720,10 @@ def _orphaned_blobs_table(
 
     try:
         if use_saved:
-            table_name_only = orphaned_blobs_table.split(".")[1]
+            table_name_only = orphaned_blobs_table.table
             if not table_exists(ctx, config["database"], table_name_only):
                 raise RuntimeError(
-                    f"Can't use saved {orphaned_blobs_table} because it does not exist"
+                    f"Can't use saved {orphaned_blobs_table.display} because it does not exist"
                 )
         else:
             _create_orphaned_blobs_table(
@@ -743,7 +740,7 @@ def _orphaned_blobs_table(
         yield orphaned_blobs_table
     finally:
         if not keep_table:
-            delete_table_by_full_name(ctx, orphaned_blobs_table)
+            delete_table(ctx, orphaned_blobs_table.database, orphaned_blobs_table.table)
 
 
 @contextmanager
@@ -755,7 +752,7 @@ def _remote_blobs_table(
     unique_name: bool = False,
     keep_table: bool = True,
     use_saved: bool = False,
-) -> Generator[str, None, None]:
+) -> Generator[TableRef, None, None]:
     """
     Context manager for creating and managing the remote_blobs table.
     """
@@ -769,10 +766,10 @@ def _remote_blobs_table(
 
     try:
         if use_saved:
-            table_name_only = remote_blobs_table.split(".")[1]
+            table_name_only = remote_blobs_table.table
             if not table_exists(ctx, config["database"], table_name_only):
                 raise RuntimeError(
-                    f"Can't use saved {remote_blobs_table} because it does not exist"
+                    f"Can't use saved {remote_blobs_table.display} because it does not exist"
                 )
 
             table_create_statement = get_table(
@@ -780,7 +777,7 @@ def _remote_blobs_table(
             )["create_table_query"]
             if not _check_schema_mismatch_for_remote_blobs(table_create_statement):
                 logging.warning(
-                    f"Existing table {remote_blobs_table} has outdated schema, will recreate it"
+                    f"Existing table {remote_blobs_table.display} has outdated schema, will recreate it"
                 )
                 recreate_table = True
 
@@ -801,28 +798,26 @@ def _remote_blobs_table(
         yield remote_blobs_table
     finally:
         if not keep_table:
-            delete_table_by_full_name(ctx, remote_blobs_table, shard=True)
+            delete_table(
+                ctx, remote_blobs_table.database, remote_blobs_table.table, shard=True
+            )
 
 
 def _collect_orphaned_blobs(
     ctx: Context,
-    local_blobs_table: str,
-    orphaned_blobs_table: str,
-    remote_blobs_table: str,
+    local_blobs_table: TableRef,
+    orphaned_blobs_table: TableRef,
+    remote_blobs_table: TableRef,
 ) -> None:
     config = ctx.obj["config"]["object_storage"]["space_usage"]
 
-    ch_client = clickhouse_client(ctx)
-    user_password = ch_client.password or ""
-
     antijoin_query = Query(
-        f"""
-        INSERT INTO {orphaned_blobs_table}
-            SELECT last_modified, obj_path, obj_size FROM {remote_blobs_table} AS object_storage
-            LEFT ANTI JOIN {local_blobs_table} AS object_table
+        """
+        INSERT INTO {dst_db:Identifier}.{dst_tbl:Identifier}
+            SELECT last_modified, obj_path, obj_size FROM {remote_db:Identifier}.{remote_tbl:Identifier} AS object_storage
+            LEFT ANTI JOIN {local_db:Identifier}.{local_tbl:Identifier} AS object_table
             ON object_table.obj_path = object_storage.obj_path
         """,
-        sensitive_args={"user_password": user_password},
     )
     logging.info("Antijoin query: {}", str(antijoin_query))
 
@@ -831,6 +826,11 @@ def _collect_orphaned_blobs(
     execute_query(
         ctx,
         antijoin_query,
+        parameters={
+            **table_ref_parameters(orphaned_blobs_table, "dst_"),
+            **table_ref_parameters(remote_blobs_table, "remote_"),
+            **table_ref_parameters(local_blobs_table, "local_"),
+        },
         timeout=timeout,
         settings=query_settings,
     )
@@ -838,15 +838,17 @@ def _collect_orphaned_blobs(
 
 def _collect_space_usage(
     ctx: Context,
-    local_blobs_table: str,
-    orphaned_blobs_table: str,
+    local_blobs_table: TableRef,
+    orphaned_blobs_table: TableRef,
 ) -> None:
     disk_conf: S3DiskConfiguration = ctx.obj["disk_configuration"]
     config = ctx.obj["config"]["object_storage"]["space_usage"]
-    space_usage_table = (
-        f"{config['database']}.{config['space_usage_table_prefix']}{disk_conf.name}"
+    space_usage_table = TableRef(
+        config["database"], f"{config['space_usage_table_prefix']}{disk_conf.name}"
     )
-    space_usage_table_new = f"{space_usage_table}_new"
+    space_usage_table_new = TableRef(
+        space_usage_table.database, space_usage_table.table + "_new"
+    )
 
     # This table will store the actual space usage data after the query
     _create_space_usage_table(
@@ -865,9 +867,7 @@ def _collect_space_usage(
         drop_existing_table=False,
     )
 
-    space_usage_queries = _get_fill_space_usage_query(
-        ctx, local_blobs_table, orphaned_blobs_table, space_usage_table_new
-    )
+    space_usage_queries = _get_fill_space_usage_query(ctx)
 
     # TODO: should probably use different setting for timeout
     timeout = config["antijoin_timeout"]
@@ -876,36 +876,51 @@ def _collect_space_usage(
         execute_query(
             ctx,
             query,
+            parameters={
+                **table_ref_parameters(local_blobs_table, "local_"),
+                **table_ref_parameters(orphaned_blobs_table, "orphaned_"),
+                **table_ref_parameters(space_usage_table_new, "dst_"),
+            },
             timeout=timeout,
             settings=query_settings,
         )
 
     settings = " SETTINGS alter_sync=1" if shard_has_decommissioned_hosts(ctx) else ""
     execute_query(
-        ctx, f"TRUNCATE TABLE {space_usage_table} SYNC{settings}", format_=None
+        ctx,
+        f"TRUNCATE TABLE {{db:Identifier}}.{{tbl:Identifier}} SYNC{settings}",
+        parameters=table_ref_parameters(space_usage_table),
+        format_=None,
     )
     execute_query(
-        ctx, f"INSERT INTO {space_usage_table} SELECT * FROM {space_usage_table_new}"
+        ctx,
+        "INSERT INTO {db:Identifier}.{tbl:Identifier} SELECT * FROM {src_db:Identifier}.{src_tbl:Identifier}",
+        parameters={
+            **table_ref_parameters(space_usage_table),
+            **table_ref_parameters(space_usage_table_new, "src_"),
+        },
     )
-    delete_table_by_full_name(ctx, space_usage_table_new, shard=True)
+    delete_table(
+        ctx, space_usage_table_new.database, space_usage_table_new.table, shard=True
+    )
 
 
 def _object_list_generator(
     ctx: Context,
-    table_name: str,
+    table_name: TableRef,
     from_time_cond: Optional[str],
     to_time_cond: Optional[str],
     query_settings: Dict[str, Any],
     timeout: Optional[int] = None,
 ) -> Callable:
     query = """
-        SELECT * FROM {{ table_name }}
+        SELECT * FROM {db:Identifier}.{tbl:Identifier}
         WHERE 1
         {%- if from_time_cond %}
-            AND last_modified >= toDateTime('{{ from_time_cond }}')
+            AND last_modified >= toDateTime({{ from_time_cond|bind }})
         {%- endif %}
         {%- if to_time_cond %}
-            AND last_modified <= toDateTime('{{ to_time_cond }}')
+            AND last_modified <= toDateTime({{ to_time_cond|bind }})
         {%- endif %}
         ORDER BY last_modified
         """
@@ -918,7 +933,7 @@ def _object_list_generator(
             timeout=timeout,
             settings=query_settings,
             stream=True,
-            table_name=table_name,
+            parameters=table_ref_parameters(table_name),
             from_time_cond=from_time_cond,
             to_time_cond=to_time_cond,
         ) as resp:
@@ -930,20 +945,20 @@ def _object_list_generator(
 
 def _orphaned_objects_stat(
     ctx: Context,
-    table_name: str,
+    table_name: TableRef,
     from_time_cond: Optional[str],
     to_time_cond: Optional[str],
     query_settings: Dict[str, Any],
     timeout: Optional[int] = None,
 ) -> Tuple[int, int]:
     query = """
-        SELECT count(*) AS count, sum(obj_size) AS size FROM {{ table_name }}
+        SELECT count(*) AS count, sum(obj_size) AS size FROM {db:Identifier}.{tbl:Identifier}
         WHERE 1
         {%- if from_time_cond %}
-            AND last_modified >= toDateTime('{{ from_time_cond }}')
+            AND last_modified >= toDateTime({{ from_time_cond|bind }})
         {%- endif %}
         {%- if to_time_cond %}
-            AND last_modified <= toDateTime('{{ to_time_cond }}')
+            AND last_modified <= toDateTime({{ to_time_cond|bind }})
         {%- endif %}
         """
 
@@ -953,7 +968,7 @@ def _orphaned_objects_stat(
         format_=OutputFormat.JSON,
         timeout=timeout,
         settings=query_settings,
-        table_name=table_name,
+        parameters=table_ref_parameters(table_name),
         from_time_cond=from_time_cond,
         to_time_cond=to_time_cond,
     )["data"][0]
@@ -982,7 +997,7 @@ def _sanity_check_before_cleanup(
     orphaned_objects_iterator: Callable,
     ch_client: ClickhouseClient,
     listing_size_in_bucket: int,
-    orphaned_blobs_table: str,
+    orphaned_blobs_table: TableRef,
     verify_paths_regex: Optional[str],
     dry_run: bool,
 ) -> None:
@@ -1015,10 +1030,8 @@ def _sanity_check_before_cleanup(
         """
         orphaned_objects_count = int(
             ch_client.query_json_data_first_row(
-                query=Query(
-                    f"SELECT count() FROM {orphaned_blobs_table}",
-                    sensitive_args={"user_password": ch_client.password or ""},
-                ),
+                query="SELECT count() FROM {db:Identifier}.{tbl:Identifier}",
+                parameters=table_ref_parameters(orphaned_blobs_table),
                 compact=True,
             )[0]
         )
@@ -1029,10 +1042,8 @@ def _sanity_check_before_cleanup(
 
         # Get a sample path from database for initial validation
         sample_path = ch_client.query_json_data_first_row(
-            query=Query(
-                f"SELECT obj_path FROM {orphaned_blobs_table} LIMIT 1",
-                sensitive_args={"user_password": ch_client.password or ""},
-            ),
+            query="SELECT obj_path FROM {db:Identifier}.{tbl:Identifier} LIMIT 1",
+            parameters=table_ref_parameters(orphaned_blobs_table),
             compact=True,
         )[0]
 
@@ -1086,7 +1097,7 @@ def _collect_remote_blobs(
     from_time: Optional[timedelta],
     to_time: timedelta,
     object_name_prefix: str,
-    remote_blobs_table: str,
+    remote_blobs_table: TableRef,
 ) -> None:
     """
     Traverse S3 disk's bucket and put object names to the ClickHouse table.
@@ -1127,18 +1138,18 @@ def _collect_remote_blobs(
 
 
 def _insert_remote_blobs_batch(
-    ctx: Context, obj_paths_batch: List[ObjListItem], remote_blobs_table: str
+    ctx: Context, obj_paths_batch: List[ObjListItem], remote_blobs_table: TableRef
 ) -> None:
     """
     Insert batch of object names to the listing table.
     """
     batch_values = ",".join(
-        f"('{item.last_modified.strftime(DATETIME_FORMAT)}','{item.path}',{item.size})"
+        f"('{item.last_modified.strftime(DATETIME_FORMAT)}',{quote_string(item.path)},{item.size})"
         for item in obj_paths_batch
     )
     execute_query(
         ctx,
-        f"INSERT INTO {remote_blobs_table} (last_modified, obj_path, obj_size) VALUES {batch_values}",
+        f"INSERT INTO {remote_blobs_table.sql} (last_modified, obj_path, obj_size) VALUES {batch_values}",
         format_=None,
         log_query=False,
     )
@@ -1147,7 +1158,7 @@ def _insert_remote_blobs_batch(
 def _insert_local_blobs_batch(
     ctx: Context,
     obj_paths_batch: List[S3ObjectLocalInfo],
-    local_blobs_table: str,
+    local_blobs_table: TableRef,
     replica: str,
     state: LocalState,
     disk_conf: S3DiskConfiguration,
@@ -1156,12 +1167,12 @@ def _insert_local_blobs_batch(
     Insert batch of object names to the listing table.
     """
     batch_values = ",".join(
-        f"('{replica}','{get_object_storage_key(disk_conf.prefix, item)}','{state}',{item.size},1)"
+        f"({quote_string(replica)},{quote_string(get_object_storage_key(disk_conf.prefix, item))},'{state}',{item.size},1)"
         for item in obj_paths_batch
     )
     execute_query(
         ctx,
-        f"INSERT INTO {local_blobs_table} (replica, obj_path, state, obj_size, ref_count) VALUES {batch_values}",
+        f"INSERT INTO {local_blobs_table.sql} (replica, obj_path, state, obj_size, ref_count) VALUES {batch_values}",
         format_=None,
         log_query=False,
     )
@@ -1169,27 +1180,26 @@ def _insert_local_blobs_batch(
 
 def _create_remote_blobs_table(
     ctx: Context,
-    table_name: str,
+    table_name: TableRef,
     replica_zk_prefix: str,
     storage_policy: str,
     replicated: bool,
     drop_existing_table: bool = False,
 ) -> None:
     if drop_existing_table:
-        delete_table_by_full_name(
+        delete_table(
             ctx,
-            table_name,
+            table_name.database,
+            table_name.table,
             shard=True,
         )
 
-    keeper_name = table_name
+    keeper_name = table_name.display
     if replicated and shard_has_decommissioned_hosts(ctx):
         keeper_name += f"_{uuid.uuid4().hex}"
     engine = (
         "ReplicatedMergeTree"
-        + ZOOKEEPER_ARGS.format(
-            replica_zk_prefix=replica_zk_prefix, table_name=keeper_name
-        )
+        + f"({quote_string(replica_zk_prefix + '/{shard}/' + keeper_name)}, '{{replica}}')"
         if replicated
         else "MergeTree"
     )
@@ -1197,29 +1207,30 @@ def _create_remote_blobs_table(
     execute_query_on_shard(
         ctx,
         f"""
-        CREATE TABLE IF NOT EXISTS {table_name}
+        CREATE TABLE IF NOT EXISTS {{db:Identifier}}.{{tbl:Identifier}}
             ({REMOTE_BLOBS_COLUMNS})
             ENGINE {engine}
             ORDER BY (last_modified, obj_path)
-            SETTINGS storage_policy = '{storage_policy}'
+            SETTINGS storage_policy = {quote_string(storage_policy)}
         """,
+        parameters=table_ref_parameters(table_name),
         format_=None,
     )
 
 
 def _create_local_blobs_table(
     ctx: Context,
-    table_name: str,
+    table_name: TableRef,
     storage_policy: str,
     drop_existing_table: bool,
 ) -> None:
     if drop_existing_table:
-        delete_table_by_full_name(ctx, table_name)
+        delete_table(ctx, table_name.database, table_name.table)
 
     execute_query(
         ctx,
         f"""
-            CREATE TABLE IF NOT EXISTS {table_name}
+            CREATE TABLE IF NOT EXISTS {{db:Identifier}}.{{tbl:Identifier}}
                 (replica String,
                 obj_path String,
                 state Enum('{LocalState.ACTIVE}', '{LocalState.SHADOW}', '{LocalState.DETACHED}'),
@@ -1227,52 +1238,57 @@ def _create_local_blobs_table(
                 ref_count UInt32)
                 ENGINE MergeTree
                 ORDER BY (replica, obj_path, state)
-                SETTINGS storage_policy = '{storage_policy}'
+                SETTINGS storage_policy = {quote_string(storage_policy)}
         """,
+        parameters=table_ref_parameters(table_name),
         format_=None,
     )
 
 
 def _create_orphaned_blobs_table(
     ctx: Context,
-    table_name: str,
+    table_name: TableRef,
     storage_policy: str,
     drop_existing_table: bool,
 ) -> None:
     if drop_existing_table:
-        delete_table_by_full_name(ctx, table_name)
+        delete_table(ctx, table_name.database, table_name.table)
 
     execute_query(
         ctx,
         f"""
-            CREATE TABLE IF NOT EXISTS {table_name}
+            CREATE TABLE IF NOT EXISTS {{db:Identifier}}.{{tbl:Identifier}}
                 (last_modified DateTime, obj_path String, obj_size UInt64)
                 ENGINE MergeTree
                 ORDER BY obj_path
-                SETTINGS storage_policy = '{storage_policy}'
+                SETTINGS storage_policy = {quote_string(storage_policy)}
         """,
+        parameters=table_ref_parameters(table_name),
         format_=None,
     )
 
 
 def _create_space_usage_table(
     ctx: Context,
-    space_usage_table_name: str,
+    space_usage_table_name: TableRef,
     replica_zk_prefix: str,
     storage_policy: str,
     drop_existing_table: bool = True,
 ) -> None:
     if drop_existing_table:
-        delete_table_by_full_name(ctx, space_usage_table_name, shard=True)
+        delete_table(
+            ctx,
+            space_usage_table_name.database,
+            space_usage_table_name.table,
+            shard=True,
+        )
 
-    keeper_name = space_usage_table_name
+    keeper_name = space_usage_table_name.display
     if drop_existing_table and shard_has_decommissioned_hosts(ctx):
         keeper_name += f"_{uuid.uuid4().hex}"
     engine = (
         "ReplicatedMergeTree"
-        + ZOOKEEPER_ARGS.format(
-            replica_zk_prefix=replica_zk_prefix, table_name=keeper_name
-        )
+        + f"({quote_string(replica_zk_prefix + '/{shard}/' + keeper_name)}, '{{replica}}')"
         if has_zk()
         else "MergeTree"
     )
@@ -1280,28 +1296,22 @@ def _create_space_usage_table(
     execute_query_on_shard(
         ctx,
         f"""
-            CREATE TABLE IF NOT EXISTS {space_usage_table_name}
+            CREATE TABLE IF NOT EXISTS {{db:Identifier}}.{{tbl:Identifier}}
                 (replica Array(String),
                 state Enum('{State.ACTIVE}', '{State.UNIQUE_FROZEN}', '{State.UNIQUE_DETACHED}', '{State.ORPHANED}'),
                 size UInt64)
                 ENGINE {engine}
                 ORDER BY (replica, state)
-                SETTINGS storage_policy = '{storage_policy}'
+                SETTINGS storage_policy = {quote_string(storage_policy)}
         """,
+        parameters=table_ref_parameters(space_usage_table_name),
         format_=None,
     )
 
 
-def _get_fill_local_blobs_table_query(
-    ctx: Context,
-    local_blobs_table: str,
-    remote_data_paths_table: str,
-    disk_name: str,
-) -> Query:
-    user_password = clickhouse_client(ctx).password or ""
-
-    query = f"""
-        INSERT INTO {local_blobs_table}
+def _get_fill_local_blobs_table_query() -> str:
+    return f"""
+        INSERT INTO {{db:Identifier}}.{{tbl:Identifier}}
             SELECT
                 hostName(),
                 remote_path,
@@ -1312,25 +1322,18 @@ def _get_fill_local_blobs_table_query(
                 ) AS status,
                 size AS obj_size,
                 1 AS ref_count
-                FROM {remote_data_paths_table}
-                WHERE disk_name = '{disk_name}'
+                FROM {{{{ remote_data_paths_table }}}}
+                WHERE disk_name = {{{{ disk_name|bind }}}}
                 SETTINGS skip_unavailable_shards=0, traverse_shadow_remote_data_paths=1
     """
-
-    return Query(query, sensitive_args={"user_password": user_password})
 
 
 def _get_fill_space_usage_query(
     ctx: Context,
-    local_blobs_table: str,
-    orphaned_blobs_table: str,
-    space_usage_table_new: str,
 ) -> list[Query]:
     """
     CTE with INSERT supported since 25.3.
     """
-    user_password = clickhouse_client(ctx).password or ""
-
     if match_ch_version(ctx, "25.3"):
         queries = [
             f"""
@@ -1342,7 +1345,7 @@ def _get_fill_space_usage_query(
                     state,
                     sum(obj_size) as sum_size,
                     sum(ref_count) as ref_count
-                FROM {local_blobs_table}
+                FROM {{local_db:Identifier}}.{{local_tbl:Identifier}}
                 GROUP BY obj_path, state
             ),
             active AS (
@@ -1375,19 +1378,19 @@ def _get_fill_space_usage_query(
                 )
                 GROUP BY replica
             )
-            INSERT INTO {space_usage_table_new} (replica, state, size)
+            INSERT INTO {{dst_db:Identifier}}.{{dst_tbl:Identifier}} (replica, state, size)
                 SELECT replica, '{State.ACTIVE}', size FROM active
                 UNION ALL
                 SELECT replica, '{State.UNIQUE_FROZEN}', size FROM unique_frozen
                 UNION ALL
                 SELECT replica, '{State.UNIQUE_DETACHED}', size FROM unique_detached
                 UNION ALL
-                SELECT ['{UNKNOWN_REPLICAS_NAME}'], '{State.ORPHANED}', toFloat64(sum(obj_size)) FROM {orphaned_blobs_table}
+                SELECT ['{UNKNOWN_REPLICAS_NAME}'], '{State.ORPHANED}', toFloat64(sum(obj_size)) FROM {{orphaned_db:Identifier}}.{{orphaned_tbl:Identifier}}
         """
         ]
     else:
         query_active = f"""
-            INSERT INTO {space_usage_table_new}
+            INSERT INTO {{dst_db:Identifier}}.{{dst_tbl:Identifier}}
                 SELECT
                     replica,
                     '{State.ACTIVE}',
@@ -1399,14 +1402,14 @@ def _get_fill_space_usage_query(
                         state,
                         sum(obj_size) as sum_size,
                         sum(ref_count) as ref_count
-                    FROM {local_blobs_table}
+                    FROM {{local_db:Identifier}}.{{local_tbl:Identifier}}
                     WHERE state = '{LocalState.ACTIVE}'
                     GROUP BY obj_path, state
                 )
                 GROUP BY replica
         """
         query_frozen = f"""
-            INSERT INTO {space_usage_table_new}
+            INSERT INTO {{dst_db:Identifier}}.{{dst_tbl:Identifier}}
                 SELECT
                     replica,
                     '{State.UNIQUE_FROZEN}',
@@ -1418,17 +1421,17 @@ def _get_fill_space_usage_query(
                         state,
                         sum(obj_size) as sum_size,
                         sum(ref_count) as ref_count
-                    FROM {local_blobs_table}
+                    FROM {{local_db:Identifier}}.{{local_tbl:Identifier}}
                     WHERE state = '{LocalState.SHADOW}'
                     AND obj_path NOT IN (
-                        SELECT obj_path FROM {local_blobs_table} WHERE state = '{LocalState.ACTIVE}'
+                        SELECT obj_path FROM {{local_db:Identifier}}.{{local_tbl:Identifier}} WHERE state = '{LocalState.ACTIVE}'
                     )
                     GROUP BY obj_path, state
                 )
                 GROUP BY replica
         """
         query_detached = f"""
-            INSERT INTO {space_usage_table_new}
+            INSERT INTO {{dst_db:Identifier}}.{{dst_tbl:Identifier}}
                 SELECT
                     replica,
                     '{State.UNIQUE_DETACHED}',
@@ -1440,26 +1443,23 @@ def _get_fill_space_usage_query(
                         state,
                         sum(obj_size) as sum_size,
                         sum(ref_count) as ref_count
-                    FROM {local_blobs_table}
+                    FROM {{local_db:Identifier}}.{{local_tbl:Identifier}}
                     WHERE state = '{LocalState.DETACHED}'
                     AND obj_path NOT IN (
-                        SELECT obj_path FROM {local_blobs_table} WHERE state IN ('{LocalState.ACTIVE}', '{LocalState.SHADOW}')
+                        SELECT obj_path FROM {{local_db:Identifier}}.{{local_tbl:Identifier}} WHERE state IN ('{LocalState.ACTIVE}', '{LocalState.SHADOW}')
                     )
                     GROUP BY obj_path, state
                 )
                 GROUP BY replica
         """
         query_orphaned = f"""
-            INSERT INTO {space_usage_table_new}
-                SELECT ['{UNKNOWN_REPLICAS_NAME}'], '{State.ORPHANED}', toFloat64(sum(obj_size)) FROM {orphaned_blobs_table}
+            INSERT INTO {{dst_db:Identifier}}.{{dst_tbl:Identifier}}
+                SELECT ['{UNKNOWN_REPLICAS_NAME}'], '{State.ORPHANED}', toFloat64(sum(obj_size)) FROM {{orphaned_db:Identifier}}.{{orphaned_tbl:Identifier}}
         """
 
         queries = [query_active, query_frozen, query_detached, query_orphaned]
 
-    return [
-        Query(query, sensitive_args={"user_password": user_password})
-        for query in queries
-    ]
+    return [Query(query) for query in queries]
 
 
 def _check_schema_mismatch_for_remote_blobs(create_query: str) -> bool:

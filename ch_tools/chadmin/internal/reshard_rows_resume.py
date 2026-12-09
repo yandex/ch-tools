@@ -12,11 +12,8 @@ from uuid import NAMESPACE_OID, uuid4, uuid5
 from click import Context, echo
 
 from ch_tools.chadmin.internal import reshard_rows_common as rows
-from ch_tools.chadmin.internal.object_storage.part_recovery_source import (
-    TableRef,
-    quote_string,
-)
 from ch_tools.chadmin.internal.utils import execute_query
+from ch_tools.common.clickhouse.client.sql import TableRef, quote_string
 
 
 def _save(marker: Path, state: dict) -> None:
