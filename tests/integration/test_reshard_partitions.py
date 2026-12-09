@@ -7,14 +7,17 @@ from unittest.mock import patch
 
 import pytest
 from click import Context
+from click.testing import CliRunner
 from kazoo.exceptions import ConnectionLoss
 
+from ch_tools.chadmin.cli.table_group import table_group
 from ch_tools.chadmin.internal.reshard_partitions import (
     Operation,
     PartitionMoveError,
     reshard_partition,
 )
 from ch_tools.chadmin.internal.reshard_planner import reshard_partitions
+from ch_tools.common.config import load_config
 
 
 def test_move_and_recover(cluster: tuple[Context, list[str]]) -> None:
@@ -225,7 +228,23 @@ def test_planned_drain(cluster: tuple[Context, list[str]]) -> None:
         "ALTER TABLE drained DROP PARTITION 2 SETTINGS alter_sync=2", host=hosts[1]
     )
     assert drain(True)["after"][1] == 0
-    assert drain(False)["status"] == "completed"
+    result = CliRunner().invoke(
+        table_group,
+        [
+            "reshard",
+            "--mode",
+            "partitions",
+            "--cluster",
+            "test",
+            "--table",
+            "default.drained",
+            "--drain-shard",
+            "1",
+        ],
+        obj={**ctx.obj, "config": load_config()},
+    )
+    assert result.exit_code == 0, (result.exception, result.output)
+    assert "status: completed" in result.output
     assert client.query("SELECT count() FROM drained") == "0"
     assert client.query("SELECT sum(p) FROM drained", host=hosts[2]) == "3"
 
