@@ -3,7 +3,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from ch_tools.chadmin.internal import reshard_rows as rows
+from ch_tools.chadmin.internal import reshard_rows_common as rows
 from ch_tools.chadmin.internal.object_storage.part_recovery_source import (
     TableRef,
     quote_identifier,
@@ -40,15 +40,15 @@ def test_keeper_aliases_do_not_prove_independent_replication_paths() -> None:
         }
     }
     with (
-        patch.object(rows, "_local_tables", return_value=receivers),
+        patch.object(rows, "local_tables", return_value=receivers),
         pytest.raises(ValueError, match="matching Keeper replication paths"),
     ):
-        rows._check_receivers(Mock(), source, source_tables, target, [replica])
+        rows.check_receivers(Mock(), source, source_tables, target, [replica])
 
 
 def test_auxiliary_keeper_without_catalog_support_fails_closed() -> None:
     with (
-        patch.object(rows, "_rows", return_value=[]),
+        patch.object(rows, "read_rows", return_value=[]),
         pytest.raises(ValueError, match="Cannot verify auxiliary Keeper"),
     ):
         rows._empty_keeper_log(
@@ -70,7 +70,7 @@ def test_partial_state_keeps_healthy_receiver_when_cluster_query_fails(
     ]
     metadata = {1: {"server_id": "one"}, 2: {"server_id": "two"}}
     with (
-        patch.object(rows, "_replica_stats", side_effect=RuntimeError("remote error")),
+        patch.object(rows, "replica_stats", side_effect=RuntimeError("remote error")),
         patch.object(
             rows,
             "execute_query",
@@ -80,7 +80,7 @@ def test_partial_state_keeps_healthy_receiver_when_cluster_query_fails(
             ],
         ) as query,
     ):
-        rows._report_target(Mock(), target, replicas, metadata)
+        rows.report_target(Mock(), target, replicas, metadata)
     for index, call in enumerate(query.call_args_list, 1):
         assert (
             f"clusterAllReplicas('new', system.tables, if(name='events', {index - 1}, {index}))"
@@ -102,10 +102,10 @@ def test_direct_target_replica_aliases_cannot_receive_twice() -> None:
     ]
     table = {"server_id": "one", "path": "", "engine": "MergeTree", "has_ttl": False}
     with (
-        patch.object(rows, "_local_tables", return_value={1: table, 2: table}),
+        patch.object(rows, "local_tables", return_value={1: table, 2: table}),
         pytest.raises(ValueError, match="same server"),
     ):
-        rows._check_receivers(Mock(), TableRef("db", "src"), {}, target, replicas)
+        rows.check_receivers(Mock(), TableRef("db", "src"), {}, target, replicas)
 
 
 def test_overlapping_routes_share_a_recovery_marker(tmp_path: Path) -> None:
@@ -116,13 +116,13 @@ def test_overlapping_routes_share_a_recovery_marker(tmp_path: Path) -> None:
         patch.object(
             rows, "get_clickhouse_config", return_value=Mock(data_path=tmp_path)
         ),
-        patch.object(rows, "_require_empty"),
+        patch.object(rows, "require_empty"),
     ):
-        marker = rows._claim_target(
+        marker = rows.claim_target(
             Mock(), rows.Destination("both", local, "id"), [one, two]
         )
         with pytest.raises(RuntimeError, match="earlier delivery is unconfirmed"):
-            rows._claim_target(Mock(), rows.Destination("subset", local, "id"), [two])
+            rows.claim_target(Mock(), rows.Destination("subset", local, "id"), [two])
     assert marker.exists()
 
 
@@ -134,9 +134,9 @@ def test_unresolved_older_marker_blocks_only_its_destination(tmp_path: Path) -> 
         rows, "get_clickhouse_config", return_value=Mock(data_path=tmp_path)
     ):
         with pytest.raises(RuntimeError, match="earlier receiver-specific"):
-            rows._claim_target(
+            rows.claim_target(
                 Mock(), rows.Destination("new", TableRef("db", "dst"), "id"), []
             )
-        assert rows._claim_target(
+        assert rows.claim_target(
             Mock(), rows.Destination("new", TableRef("db", "elsewhere"), "id"), []
         ).exists()

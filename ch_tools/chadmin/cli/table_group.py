@@ -63,9 +63,20 @@ def table_group() -> None:
 @option("--table", required=True, metavar="DB.LOCAL", help="Local source table.")
 @option(
     "--target-distributed",
-    required=True,
     metavar="DB.DISTRIBUTED",
     help="Distributed table pointing at the empty destination.",
+)
+@option("--target-cluster", help="Target cluster for a generated Distributed route.")
+@option(
+    "--target-table",
+    metavar="DB.LOCAL",
+    help="Local receiver table for the generated route.",
+)
+@option("--sharding-key", help="ClickHouse expression for the generated route.")
+@option(
+    "--resumable",
+    is_flag=True,
+    help="Stage and publish one target partition at a time. Repeat on the same host to resume.",
 )
 @option(
     "-n",
@@ -79,7 +90,11 @@ def reshard_command(
     mode: str,
     cluster: str,
     table: str,
-    target_distributed: str,
+    target_distributed: Optional[str],
+    target_cluster: Optional[str],
+    target_table: Optional[str],
+    sharding_key: Optional[str],
+    resumable: bool,
     dry_run: bool,
 ) -> None:
     """Copy fixed history through the destination's Distributed engine.
@@ -97,9 +112,24 @@ def reshard_command(
     name across all routes from this host. An interrupted or unverified load
     keeps its marker. Reconcile tagged queries, queues and stored rows before
     clearing it and retrying against an empty target.
+
+    With --resumable, reserve local disk space for staging one partition on the
+    receivers. Allow CREATE/DROP TABLE and ALTER REPLACE PARTITION there.
+    Publication bypasses insert triggers and requires targets without dependents.
+    Keep the source, route and exclusively owned target fixed through recovery.
     """
     if mode == "rows":
-        reshard_rows(ctx, cluster, table, target_distributed, dry_run)
+        reshard_rows(
+            ctx,
+            cluster,
+            table,
+            target_distributed,
+            dry_run,
+            target_cluster,
+            target_table,
+            sharding_key,
+            resumable,
+        )
 
 
 @table_group.command("get")
