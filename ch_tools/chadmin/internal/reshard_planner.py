@@ -117,6 +117,11 @@ def partition_plan(
         remaining_skew_bytes=max(totals.values()) - min(totals.values()),
         moves=moves,
         remaining=remaining,
+        blockers=(
+            _placement_blockers(pending, to_shard, used, free)
+            if remaining or (pending and not moves)
+            else []
+        ),
         reason=reason,
         status=(
             "blocked"
@@ -124,6 +129,33 @@ def partition_plan(
             else "ready"
         ),
     )
+
+
+def _placement_blockers(
+    pending: dict[tuple[int, str], Size],
+    to_shard: int | None,
+    used: dict[int, set[str]],
+    free: dict[int, int],
+) -> list[dict]:
+    blockers = []
+    for (src, pid), size in sorted(pending.items()):
+        for dst in sorted(used):
+            if dst == src or (to_shard is not None and dst != to_shard):
+                continue
+            if pid in used[dst]:
+                detail = (
+                    "Partition is already active, detached or reserved on the receiver"
+                )
+            elif free[dst] < size.on_disk:
+                detail = (
+                    f"Needs {size.on_disk} bytes on each replica, {free[dst]} available"
+                )
+            else:
+                continue
+            blockers.append(
+                dict(from_shard=src, to_shard=dst, partition_id=pid, reason=detail)
+            )
+    return blockers
 
 
 def _check_pending(
@@ -145,15 +177,14 @@ def _check_pending(
         if zk.exists(root):
             for name in sorted(known.keys() & set(zk.get_children(root))):
                 operation = Operation.load(zk, root + "/" + name)
-                if (
-                    operation.state
-                    and operation.state["from"] in endpoint_paths
-                    and operation.state["to"] in endpoint_paths
-                ):
-                    raise PartitionMoveError(
-                        f"Inspect or resume partition {known[name]} from shard {endpoint_paths[operation.state['from']]} "
-                        f"to shard {endpoint_paths[operation.state['to']]} before replanning ({operation.path})"
-                    )
+                if operation.state:
+                    src = operation.state["from"]
+                    dst = operation.state["to"]
+                    if src in endpoint_paths or dst in endpoint_paths:
+                        raise PartitionMoveError(
+                            f"Inspect or resume partition {known[name]} from {endpoint_paths.get(src, src)} "
+                            f"to {endpoint_paths.get(dst, dst)} before replanning ({operation.path})"
+                        )
 
 
 def reshard_partitions(
@@ -230,6 +261,13 @@ def reshard_partitions(
         check = reshard_partition(
             ctx, cluster=cluster, table=table, **args, dry_run=True
         )
+        if (
+            check["status"] == "ready"
+            and check["source"]["bytes"] != move["bytes_on_disk"]
+        ):
+            check.update(
+                status="blocked", reason="Partition size changed during planning"
+            )
         if check["status"] == "ready":
             move["snapshot"] = check["snapshot"]
         else:
@@ -249,4 +287,5 @@ def reshard_partitions(
             expected_snapshot=move["snapshot"],
             dry_run=False,
         )
+    plan["status"] = "completed"
     return plan

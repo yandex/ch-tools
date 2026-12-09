@@ -19,6 +19,7 @@ from cloup.constraints import (
 
 from ch_tools.chadmin.cli.chadmin_group import Chadmin
 from ch_tools.chadmin.internal.clickhouse_disks import CLICKHOUSE_PATH
+from ch_tools.chadmin.internal.reshard_planner import reshard_partitions
 from ch_tools.chadmin.internal.reshard_rows import reshard_rows
 from ch_tools.chadmin.internal.system import match_ch_version
 from ch_tools.chadmin.internal.table import (
@@ -58,7 +59,7 @@ def table_group() -> None:
 
 
 @table_group.command("reshard")
-@option("--mode", required=True, type=Choice(["rows"]))
+@option("--mode", required=True, type=Choice(["rows", "partitions"]))
 @option("--cluster", required=True, help="Source cluster.")
 @option("--table", required=True, metavar="DB.LOCAL", help="Local source table.")
 @option(
@@ -78,11 +79,19 @@ def table_group() -> None:
     is_flag=True,
     help="Stage and publish one target partition at a time. Repeat on the same host to resume.",
 )
+@option("--from-shard", type=int, help="Limit partition moves to this donor.")
+@option("--to-shard", type=int, help="Limit partition moves to this receiver.")
+@option("--partition-id", help="Move only this closed partition ID.")
+@option(
+    "--drain-shard",
+    type=int,
+    help="Plan evacuation of all partitions of the selected table on this shard.",
+)
 @option(
     "-n",
     "--dry-run",
     is_flag=True,
-    help="Show the routing plan without inserting rows.",
+    help="Show the plan and its constraints before transferring data.",
 )
 @pass_context
 def reshard_command(
@@ -95,9 +104,22 @@ def reshard_command(
     target_table: Optional[str],
     sharding_key: Optional[str],
     resumable: bool,
+    from_shard: Optional[int],
+    to_shard: Optional[int],
+    partition_id: Optional[str],
+    drain_shard: Optional[int],
     dry_run: bool,
 ) -> None:
-    """Copy fixed history through the destination's Distributed engine.
+    """Redistribute fixed history by row or move closed partitions between shards.
+
+    With --mode partitions, keep the selected partitions closed to writes,
+    mutations and administrative changes through recovery. For automatic balancing
+    this applies to every candidate partition. Physical relocation can invalidate
+    sharding-key pruning (optimize_skip_unused_shards). Distributed reads may
+    see both copies between ATTACH and donor cleanup. The plan reports compressed
+    bytes by shard and space required on the receivers.
+
+    With --mode rows, history follows the destination's Distributed routing.
 
     Keep history, schemas and topology fixed. Use a new MergeTree or
     ReplicatedMergeTree target without TTL and stop all other
@@ -118,7 +140,28 @@ def reshard_command(
     Publication bypasses insert triggers and requires targets without dependents.
     Keep the source, route and exclusively owned target fixed through recovery.
     """
-    if mode == "rows":
+    if mode == "partitions":
+        if any(
+            (target_distributed, target_cluster, target_table, sharding_key, resumable)
+        ):
+            raise ValueError("Row routing options require --mode rows")
+        plan = reshard_partitions(
+            ctx,
+            cluster,
+            table,
+            from_shard,
+            to_shard,
+            partition_id,
+            drain_shard,
+            dry_run,
+        )
+        print_response(ctx, plan, default_format="yaml")
+    else:
+        if any(
+            value is not None
+            for value in (from_shard, to_shard, partition_id, drain_shard)
+        ):
+            raise ValueError("Partition move options require --mode partitions")
         reshard_rows(
             ctx,
             cluster,

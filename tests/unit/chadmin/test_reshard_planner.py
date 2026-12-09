@@ -6,7 +6,8 @@ def test_balance_can_cross_the_mean_without_using_an_occupied_partition() -> Non
         1: {"closed": Size(50, 60), "shared": Size(50, 55)},
         2: {"shared": Size(20, 25)},
     }
-    args = (inventory, {1: 0, 2: 60}, {1: set(), 2: set()}, None, None, None, None)
+    occupied: dict[int, set[str]] = {1: set(), 2: set()}
+    args = (inventory, {1: 0, 2: 60}, occupied, None, None, None, None)
     plan = partition_plan(*args)
     assert plan["after"] == {1: 50, 2: 70}
     assert [m["partition_id"] for m in plan["moves"]] == ["closed"]
