@@ -53,15 +53,14 @@ def _read(ctx: Context, sql: str, host: str) -> list[dict]:
 def _stage_engine(engine: str, generation: str, shard: int, index: int) -> str:
     if engine.startswith("ReplicatedMergeTree"):
         # Replace only the replication arguments; retain keys, policy and other settings.
-        match = re.match(
-            r"^ReplicatedMergeTree(?:\((?:'(?:\\.|''|[^'\\])*'|[^'()])*\))?(?= |$)",
-            engine,
-        )
-        if not match:
+        suffix = engine[len("ReplicatedMergeTree") :]
+        if suffix.startswith("("):
+            _, suffix = rows.split_engine_arguments(engine, len("ReplicatedMergeTree"))
+        if suffix and not suffix.startswith(" "):
             raise ValueError(f"Unrecognized replicated engine: {engine}")
         return (
             f"ReplicatedMergeTree('/ch-tools/reshard-rows/{generation}/{shard}', 'r{index}')"
-            + engine[match.end() :]
+            + suffix
         )
     if not re.match(r"^MergeTree(?:\(\))?(?= |$)", engine):
         raise ValueError(f"Unsupported staging engine: {engine}")

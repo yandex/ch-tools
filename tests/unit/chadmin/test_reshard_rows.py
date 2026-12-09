@@ -8,6 +8,7 @@ from ch_tools.chadmin.internal.object_storage.part_recovery_source import (
     TableRef,
     quote_identifier,
 )
+from ch_tools.chadmin.internal.reshard_rows import _validate_key
 
 
 def test_distributed_metadata_preserves_nested_key_and_storage_policy() -> None:
@@ -140,3 +141,16 @@ def test_unresolved_older_marker_blocks_only_its_destination(tmp_path: Path) -> 
         assert rows.claim_target(
             Mock(), rows.Destination("new", TableRef("db", "elsewhere"), "id"), []
         ).exists()
+
+
+def test_generated_route_treats_the_key_as_one_sql_expression() -> None:
+    _validate_key("cityHash64(concat(tags[1], ')/;--', `user.id`))")
+    for expression in (
+        "id) + (2",
+        "(id]",
+        "id /* x */",
+        "id; SELECT 1",
+        "f('unterminated)",
+    ):
+        with pytest.raises(ValueError):
+            _validate_key(expression)

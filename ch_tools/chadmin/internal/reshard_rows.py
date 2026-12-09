@@ -15,6 +15,26 @@ from ch_tools.chadmin.internal.reshard_rows_resume import copy_partitions
 from ch_tools.chadmin.internal.utils import execute_query
 
 
+def _validate_key(expression: str) -> None:
+    """Keep operator SQL inside the sharding expression of the cluster function."""
+    # Quotes may legitimately contain delimiters, comments or SQL keywords.
+    bare = shared.mask_sql_quotes(expression)
+    if (
+        not bare.strip()
+        or not re.fullmatch(r"[\w\s.,()+*/%<>=!&|^~?:\[\]-]+", bare)
+        or re.search(r"--|/\*|\*/|\b(?:SELECT|SETTINGS|UNION)\b", bare, re.I)
+    ):
+        raise ValueError("Expected a single scalar sharding expression")
+    closing = []
+    for token in bare:
+        if token in "([":
+            closing.append(")" if token == "(" else "]")
+        elif token in ")]" and (not closing or closing.pop() != token):
+            raise ValueError("Unbalanced sharding expression")
+    if closing:
+        raise ValueError("Unbalanced sharding expression")
+
+
 def reshard_rows(  # pylint: disable=too-many-locals
     ctx: Context,
     cluster: str,
@@ -35,13 +55,7 @@ def reshard_rows(  # pylint: disable=too-many-locals
         target = shared.destination(ctx, distributed)
         route = distributed.sql
     elif not distributed and target_cluster and target_table and sharding_key:
-        if (
-            not re.fullmatch(r"[a-zA-Z0-9_(),+*% \-]+", sharding_key)
-            or "--" in sharding_key
-        ):
-            raise ValueError(
-                "Use a sharding expression of identifiers, functions and arithmetic, or a Distributed table"
-            )
+        _validate_key(sharding_key)
         target = shared.Destination(
             target_cluster, parse_qualified_table(target_table), sharding_key
         )

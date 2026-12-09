@@ -50,30 +50,54 @@ def predicate(table: TableRef, column: str = "table") -> str:
     return f"database={quote_string(table.database)} AND {column}={quote_string(table.table)}"
 
 
-def _engine_arguments(engine: str) -> list[str]:
-    """Split ClickHouse's canonical engine_full at outer commas, before SETTINGS."""
-    prefix = "Distributed("
-    if not engine.startswith(prefix):
-        raise ValueError("--target-distributed must be a Distributed table")
-    start = len(prefix)
+def mask_sql_quotes(sql: str) -> str:
+    """Mask quoted tokens without changing offsets in the original SQL."""
+    masked = list(sql)
+    quote = ""
+    index = 0
+    while index < len(sql):
+        char = sql[index]
+        if quote:
+            masked[index] = " "
+            if char == "\\" or (char == quote and sql[index + 1 : index + 2] == quote):
+                index += 1
+                if index < len(sql):
+                    masked[index] = " "
+            elif char == quote:
+                quote = ""
+        elif char in ("'", '"', "`"):
+            quote = char
+            masked[index] = "x"
+        index += 1
+    if quote:
+        raise ValueError("Unterminated quoted SQL token")
+    return "".join(masked)
+
+
+def split_engine_arguments(engine: str, opening: int) -> tuple[list[str], str]:
+    start = opening + 1
     depth = 0
     args = []
-    tokens = (
-        r"""'(?:\\.|''|[^'\\])*'|"(?:\\.|""|[^"\\])*"|`(?:\\.|``|[^`\\])*`|[\[\](),]"""
-    )
-    for match in re.finditer(tokens, engine[start:]):
+    masked = mask_sql_quotes(engine)
+    for match in re.finditer(r"[\[\](),]", masked[start:]):
         token = match[0]
-        if token in ("(", "["):
+        end = opening + 1 + match.start()
+        if token in "([":
             depth += 1
-        elif token in (")", "]") and depth:
+        elif token in ")]" and depth:
             depth -= 1
-        elif depth == 0 and token in (",", ")"):
-            end = len(prefix) + match.start()
+        elif depth == 0 and token in ",)":
             args.append(engine[start:end].strip())
             if token == ")":
-                return args
+                return args, engine[end + 1 :]
             start = end + 1
-    raise ValueError(f"Cannot resolve Distributed engine arguments: {engine}")
+    raise ValueError(f"Cannot resolve engine arguments: {engine}")
+
+
+def _engine_arguments(engine: str) -> list[str]:
+    if not engine.startswith("Distributed("):
+        raise ValueError("--target-distributed must be a Distributed table")
+    return split_engine_arguments(engine, len("Distributed"))[0]
 
 
 @dataclass
