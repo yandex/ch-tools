@@ -404,17 +404,7 @@ class PartitionMove:
         target: list[dict],
         dry_run: bool,
     ) -> str:
-        identity = _digest(
-            [
-                source.path,
-                source.uuid,
-                dest.path,
-                dest.uuid,
-                dest.host,
-                source.schema,
-                original,
-            ]
-        )
+        identity = _snapshot(source, dest, original)
         state = operation.state
         if state and (state["snapshot"] != identity or state["phase"] == "dropping"):
             raise PartitionMoveError(
@@ -494,6 +484,20 @@ class PartitionMove:
         return "moved"
 
 
+def _snapshot(source: Replica, dest: Replica, original: list[dict]) -> str:
+    return _digest(
+        [
+            source.path,
+            source.uuid,
+            dest.path,
+            dest.uuid,
+            dest.host,
+            source.schema,
+            original,
+        ]
+    )
+
+
 def _representative(replicas: list[Replica], pinned_host: str | None) -> Replica:
     for replica in replicas:
         if replica.current and (pinned_host is None or replica.host == pinned_host):
@@ -501,6 +505,33 @@ def _representative(replicas: list[Replica], pinned_host: str | None) -> Replica
     raise PartitionMoveError(
         f"No current replica of shard {replicas[0].shard} matching the operation"
     )
+
+
+def _validate_replicas(
+    move: PartitionMove,
+    source: Replica,
+    donors: list[Replica],
+    receivers: list[Replica],
+) -> None:
+    for replica in donors + receivers:
+        if replica.problem:
+            raise PartitionMoveError(f"{replica.host}: {replica.problem}")
+    for replicas in (donors, receivers):
+        if len({r.replica_name for r in replicas}) != len(replicas) or any(
+            r.replica_count != len(replicas) or r.path != replicas[0].path
+            for r in replicas
+        ):
+            raise PartitionMoveError(
+                "Cluster endpoints do not describe all distinct replicas of each shard"
+            )
+    for replica in donors + receivers:
+        if (replica.schema, replica.policy, replica.disk) != (
+            source.schema,
+            source.policy,
+            source.disk,
+        ):
+            raise PartitionMoveError("Incompatible table schema or storage policy")
+        move.check_idle(replica)
 
 
 def _summary(replica: Replica, parts: list[dict]) -> dict:
@@ -522,6 +553,7 @@ def reshard_partition(
     to_shard: int,
     partition_id: str,
     dry_run: bool,
+    expected_snapshot: str | None = None,
 ) -> dict:
     """Move one partition closed to writes and mutations, including during recovery.
 
@@ -578,31 +610,18 @@ def reshard_partition(
             source = _representative(donors, operation.state.get("source_host"))
             dest = _representative(receivers, operation.state.get("destination_host"))
             original, target = move.parts(source.host), move.parts(dest.host)
+            snapshot = _snapshot(source, dest, original)
+            if expected_snapshot is not None and snapshot != expected_snapshot:
+                raise PartitionMoveError(
+                    "Source parts or endpoints changed since planning"
+                )
             report.update(
+                snapshot=snapshot,
                 source=_summary(source, original),
                 destination=_summary(dest, target),
                 destination_available_bytes=dest.available,
             )
-            for replicas in (donors, receivers):
-                if len({r.replica_name for r in replicas}) != len(replicas) or any(
-                    r.replica_count != len(replicas) or r.path != replicas[0].path
-                    for r in replicas
-                ):
-                    raise PartitionMoveError(
-                        "Cluster endpoints do not describe all distinct replicas of each shard"
-                    )
-            for replica in donors + receivers:
-                if replica.problem:
-                    raise PartitionMoveError(f"{replica.host}: {replica.problem}")
-                if (replica.schema, replica.policy, replica.disk) != (
-                    source.schema,
-                    source.policy,
-                    source.disk,
-                ):
-                    raise PartitionMoveError(
-                        "Incompatible table schema or storage policy"
-                    )
-                move.check_idle(replica)
+            _validate_replicas(move, source, donors, receivers)
             if not original or not any(int(p["rows"]) for p in original):
                 raise PartitionMoveError("Source partition is absent or empty")
             if any(

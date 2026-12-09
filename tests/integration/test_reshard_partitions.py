@@ -22,6 +22,7 @@ from ch_tools.chadmin.internal.reshard_partitions import (
     PartitionMoveError,
     reshard_partition,
 )
+from ch_tools.chadmin.internal.reshard_planner import reshard_partitions
 from ch_tools.common import logging
 from ch_tools.common.clickhouse.client import ClickhouseClient
 from ch_tools.common.clickhouse.config.clickhouse import ClickhousePort
@@ -306,6 +307,38 @@ def test_move_and_recover(cluster: tuple[Context, list[str]]) -> None:
     assert plan["source"]["rows"] == plan["destination"]["rows"] == 2
 
 
+def test_planned_drain(cluster: tuple[Context, list[str]]) -> None:
+    ctx, hosts = cluster
+    client = ctx.obj["chcli"]
+    for index, host in enumerate(hosts):
+        shard = 1 if index == 0 else 2
+        client.query(
+            f"CREATE TABLE drained (p UInt32) ENGINE=ReplicatedMergeTree('/drained/{shard}','r{index}') PARTITION BY p ORDER BY p",
+            host=host,
+        )
+    client.query("INSERT INTO drained VALUES (1),(2)")
+    client.query("INSERT INTO drained VALUES (2)", host=hosts[1])
+    for host in hosts:
+        client.query("SYSTEM SYNC REPLICA drained", host=host)
+
+    def drain(dry: bool) -> dict:
+        return reshard_partitions(
+            ctx, "test", "default.drained", None, None, None, 1, dry
+        )
+
+    assert drain(True)["remaining"] == ["2"]
+    with pytest.raises(PartitionMoveError, match="Drain plan"):
+        drain(False)
+    assert client.query("SELECT count() FROM drained") == "2"
+    client.query(
+        "ALTER TABLE drained DROP PARTITION 2 SETTINGS alter_sync=2", host=hosts[1]
+    )
+    assert drain(True)["after"][1] == 0
+    assert drain(False)["status"] == "ready"
+    assert client.query("SELECT count() FROM drained") == "0"
+    assert client.query("SELECT sum(p) FROM drained", host=hosts[2]) == "3"
+
+
 def test_unsupported_storage(cluster: tuple[Context, list[str]]) -> None:
     ctx, hosts = cluster
     client = ctx.obj["chcli"]
@@ -316,6 +349,8 @@ def test_unsupported_storage(cluster: tuple[Context, list[str]]) -> None:
             host=host,
         )
     client.query("INSERT INTO multi VALUES (1)")
+    for host in hosts:
+        client.query("SYSTEM SYNC REPLICA multi", host=host)
     plan = reshard_partition(
         ctx,
         cluster="test",
