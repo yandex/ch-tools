@@ -218,6 +218,39 @@ def test_invalid_excluded_reasons_prevent_cleanup(
     operations["drop_detached_part"].assert_not_called()
 
 
+@pytest.mark.parametrize("excluded_reasons", [[], ["broken-on-start"]])
+def test_missing_reason_in_inventory(
+    operations: dict, excluded_reasons: list[str]
+) -> None:
+    first = make_part("broken_1_1_1_0", reason="broken")
+    second = make_part("2_2_1_0")
+    del second["reason"]
+    operations["list_detached_parts"].return_value = [first, second]
+
+    result = CliRunner().invoke(
+        detached_parts_cleanup_command,
+        ["--lock-file", str(operations["lock_file"])],
+        default_map={
+            "with_reason_retention": 7200,
+            "without_reason_retention": 3600,
+            "excluded_reasons": excluded_reasons,
+        },
+    )
+
+    drop = operations["drop_detached_part"]
+    if excluded_reasons:
+        assert result.exit_code == 1
+        assert isinstance(result.exception, KeyError)
+        assert result.exception.args == ("reason",)
+        drop.assert_not_called()
+    else:
+        assert result.exit_code == 0, result.exception
+        assert [call.args[3] for call in drop.call_args_list] == [
+            first["name"],
+            second["name"],
+        ]
+
+
 def test_empty_selection_does_not_delete(operations: dict) -> None:
     assert invoke(operations).exit_code == 0
     operations["drop_detached_part"].assert_not_called()

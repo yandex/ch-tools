@@ -103,7 +103,7 @@ def detached_parts_cleanup_command(
                 logging.warning(
                     "Skip detached part present on multiple disks: {}", part
                 )
-            elif part["reason"] in excluded_reasons:
+            elif excluded_reasons and part["reason"] in excluded_reasons:
                 logging.info("Skip detached part with excluded reason: {}", part)
             else:
                 eligible_parts.append(part)
