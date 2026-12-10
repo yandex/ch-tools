@@ -104,6 +104,7 @@ DEFAULT_CONFIG = {
         "detached-parts-cleanup": {
             "with_reason_retention": 2592000,
             "without_reason_retention": 0,
+            "excluded_reasons": [],
         },
         "database": {
             "lock": {
