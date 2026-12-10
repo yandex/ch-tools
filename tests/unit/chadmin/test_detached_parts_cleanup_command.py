@@ -189,9 +189,19 @@ def test_excluded_reasons_from_config(
         )
 
 
-@pytest.mark.parametrize("invalid", ["broken", None, [123], [""], [" broken"]])
+@pytest.mark.parametrize(
+    "invalid,expected_error",
+    [
+        ("broken", "excluded_reasons must be a list"),
+        (None, "excluded_reasons must be a list"),
+        (["broken", 123], "Expected a string in excluded_reasons, got 123"),
+        ([""], "excluded_reasons contains an empty string"),
+        ([" broken"], "Unexpected whitespace around excluded reason ' broken'"),
+        (["broken "], "Unexpected whitespace around excluded reason 'broken '"),
+    ],
+)
 def test_invalid_excluded_reasons_prevent_cleanup(
-    operations: dict, invalid: Any
+    operations: dict, invalid: Any, expected_error: str
 ) -> None:
     result = CliRunner().invoke(
         detached_parts_cleanup_command,
@@ -203,7 +213,7 @@ def test_invalid_excluded_reasons_prevent_cleanup(
         },
     )
     assert result.exit_code == 1
-    assert "excluded_reasons must be a list" in result.output
+    assert result.output == f"Error: {expected_error}\n"
     operations["list_detached_parts"].assert_not_called()
     operations["drop_detached_part"].assert_not_called()
 

@@ -66,13 +66,21 @@ def detached_parts_cleanup_command(
         return
 
     reasons = (ctx.default_map or {}).get("excluded_reasons", [])
-    if not isinstance(reasons, list) or not all(
-        isinstance(reason, str) and reason and reason == reason.strip()
-        for reason in reasons
-    ):
-        raise ClickException(
-            "excluded_reasons must be a list of non-empty, trimmed strings"
-        )
+    if not isinstance(reasons, list):
+        raise ClickException("excluded_reasons must be a list")
+
+    for reason in reasons:
+        if not isinstance(reason, str):
+            raise ClickException(
+                f"Expected a string in excluded_reasons, got {reason!r}"
+            )
+        if reason == "":
+            raise ClickException("excluded_reasons contains an empty string")
+        if reason != reason.strip():
+            raise ClickException(
+                f"Unexpected whitespace around excluded reason {reason!r}"
+            )
+
     excluded_reasons = set(reasons)
 
     with _cleanup_lock(lock_file) as acquired:
