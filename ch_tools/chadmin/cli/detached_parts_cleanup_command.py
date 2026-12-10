@@ -65,6 +65,24 @@ def detached_parts_cleanup_command(
         logging.info("Detached parts cleanup is disabled")
         return
 
+    reasons = (ctx.default_map or {}).get("excluded_reasons", [])
+    if not isinstance(reasons, list):
+        raise ClickException("excluded_reasons must be a list")
+
+    for reason in reasons:
+        if not isinstance(reason, str):
+            raise ClickException(
+                f"Expected a string in excluded_reasons, got {reason!r}"
+            )
+        if reason == "":
+            raise ClickException("excluded_reasons contains an empty string")
+        if reason != reason.strip():
+            raise ClickException(
+                f"Unexpected whitespace around excluded reason {reason!r}"
+            )
+
+    excluded_reasons = set(reasons)
+
     with _cleanup_lock(lock_file) as acquired:
         if not acquired:
             logging.info("Detached parts cleanup is already running; skipping")
@@ -85,6 +103,8 @@ def detached_parts_cleanup_command(
                 logging.warning(
                     "Skip detached part present on multiple disks: {}", part
                 )
+            elif excluded_reasons and part["reason"] in excluded_reasons:
+                logging.info("Skip detached part with excluded reason: {}", part)
             else:
                 eligible_parts.append(part)
                 continue

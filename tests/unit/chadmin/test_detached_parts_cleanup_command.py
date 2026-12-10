@@ -15,6 +15,7 @@ from ch_tools.chadmin.cli.detached_parts_cleanup_command import (
 )
 from ch_tools.chadmin.internal.part import drop_detached_part
 from ch_tools.common.clickhouse.client.clickhouse_client import ClickhouseClient
+from ch_tools.common.config import load_config
 
 
 @pytest.fixture
@@ -108,6 +109,7 @@ def make_part(name: str = "1_1_1_0", **kwargs: Any) -> dict:
         "disk_name": "local",
         "path": f"/data/detached/{name}",
         "disks_count": 1,
+        "reason": "",
         **kwargs,
     }
 
@@ -141,6 +143,114 @@ def test_cleanup_uses_sql_drop_for_all_names(
     )
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_excluded_reasons_from_config(
+    operations: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    config_file = tmp_path / "config.yaml"
+    monkeypatch.setattr("ch_tools.common.config.CONFIG_FILE", str(config_file))
+    parts = [
+        make_part("broken-on-start_1_1_1_0", reason="broken-on-start"),
+        make_part("broken_2_2_1_0", reason="broken"),
+        make_part("ignored_3_3_1_0", reason="ignored"),
+    ]
+    operations["list_detached_parts"].return_value = parts
+    args = ["--lock-file", str(operations["lock_file"])]
+    if dry_run:
+        args.append("--dry-run")
+
+    # Reload as the scheduled command would after each configuration change.
+    for configured, eligible in [
+        (None, parts),
+        ("[broken, ignored]", parts[:1]),
+        ("[]", parts),
+    ]:
+        if configured is not None:
+            config_file.write_text(
+                f"chadmin:\n  detached-parts-cleanup:\n    excluded_reasons: {configured}\n"
+            )
+        drop = operations["drop_detached_part"]
+        drop.reset_mock()
+        config = load_config()["chadmin"]["detached-parts-cleanup"]
+        result = CliRunner().invoke(
+            detached_parts_cleanup_command, args, default_map=config
+        )
+        assert result.exit_code == 0, result.exception
+        assert [call.args[3] for call in drop.call_args_list] == [
+            part["name"] for part in eligible
+        ]
+        assert all(call.kwargs["dry_run"] == dry_run for call in drop.call_args_list)
+        operations["logging.info"].assert_called_with(
+            "Detached parts cleanup{}: processed={}, skipped={}, failed={}",
+            " (dry run)" if dry_run else "",
+            len(eligible),
+            len(parts) - len(eligible),
+            0,
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid,expected_error",
+    [
+        ("broken", "excluded_reasons must be a list"),
+        (None, "excluded_reasons must be a list"),
+        (["broken", 123], "Expected a string in excluded_reasons, got 123"),
+        ([""], "excluded_reasons contains an empty string"),
+        ([" broken"], "Unexpected whitespace around excluded reason ' broken'"),
+        (["broken "], "Unexpected whitespace around excluded reason 'broken '"),
+    ],
+)
+def test_invalid_excluded_reasons_prevent_cleanup(
+    operations: dict, invalid: Any, expected_error: str
+) -> None:
+    result = CliRunner().invoke(
+        detached_parts_cleanup_command,
+        ["--lock-file", str(operations["lock_file"])],
+        default_map={
+            "with_reason_retention": 7200,
+            "without_reason_retention": 0,
+            "excluded_reasons": invalid,
+        },
+    )
+    assert result.exit_code == 1
+    assert result.output == f"Error: {expected_error}\n"
+    operations["list_detached_parts"].assert_not_called()
+    operations["drop_detached_part"].assert_not_called()
+
+
+@pytest.mark.parametrize("excluded_reasons", [[], ["broken-on-start"]])
+def test_missing_reason_in_inventory(
+    operations: dict, excluded_reasons: list[str]
+) -> None:
+    first = make_part("broken_1_1_1_0", reason="broken")
+    second = make_part("2_2_1_0")
+    del second["reason"]
+    operations["list_detached_parts"].return_value = [first, second]
+
+    result = CliRunner().invoke(
+        detached_parts_cleanup_command,
+        ["--lock-file", str(operations["lock_file"])],
+        default_map={
+            "with_reason_retention": 7200,
+            "without_reason_retention": 3600,
+            "excluded_reasons": excluded_reasons,
+        },
+    )
+
+    drop = operations["drop_detached_part"]
+    if excluded_reasons:
+        assert result.exit_code == 1
+        assert isinstance(result.exception, KeyError)
+        assert result.exception.args == ("reason",)
+        drop.assert_not_called()
+    else:
+        assert result.exit_code == 0, result.exception
+        assert [call.args[3] for call in drop.call_args_list] == [
+            first["name"],
+            second["name"],
+        ]
+
+
 def test_empty_selection_does_not_delete(operations: dict) -> None:
     assert invoke(operations).exit_code == 0
     operations["drop_detached_part"].assert_not_called()
@@ -148,7 +258,13 @@ def test_empty_selection_does_not_delete(operations: dict) -> None:
 
 def test_cleanup_does_not_require_disk_or_path_fields(operations: dict) -> None:
     operations["list_detached_parts"].return_value = [
-        {"database": "db", "table": "test", "name": "1_1_1_0", "disks_count": 1}
+        {
+            "database": "db",
+            "table": "test",
+            "name": "1_1_1_0",
+            "disks_count": 1,
+            "reason": "",
+        }
     ]
     assert invoke(operations).exit_code == 0
     operations["drop_detached_part"].assert_called_once()
