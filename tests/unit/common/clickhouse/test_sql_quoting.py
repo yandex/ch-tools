@@ -188,4 +188,4 @@ def test_explicit_bindings_on_both_transports(transport: ClickhousePort) -> None
             assert popen.call_args.args[0][-3:] == [
                 f"--param_{k}={v}" for k, v in wire.items()
             ]
-            proc.communicate.assert_called_once_with(input=sql.encode())
+            proc.communicate.assert_called_once_with(input=sql.encode(), timeout=1)

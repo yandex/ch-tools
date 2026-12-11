@@ -396,3 +396,16 @@ def test_client_version_cache_invalidates(
     with client_config("four"):
         pass
     assert counter.read_text() == "3"
+
+
+def test_tcp_timeout_kills_and_reaps_the_client(
+    client_process: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TEST_CLIENT_WAIT", "1")
+    monkeypatch.setenv("TEST_CLIENT_READY", str(client_process.parent / "ready"))
+    with pytest.raises(subprocess.TimeoutExpired):
+        make_client("password").query("SELECT 42", timeout=1, log_query=False)
+    report = json.loads(client_process.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(report["pid"], 0)
+    assert not Path(report["config_path"]).parent.exists()

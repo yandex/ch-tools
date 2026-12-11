@@ -39,6 +39,13 @@
 {% endfor %}
             </shard>
         </cluster>
+        <rows_weighted>
+            <shard><weight>2</weight><replica><host>clickhouse02</host><port>9000</port></replica></shard>
+            <shard><weight>1</weight><replica><host>clickhouse01</host><port>9000</port></replica></shard>
+        </rows_weighted>
+        <rows_receiver>
+            <shard><replica><host>clickhouse01</host><port>9000</port></replica></shard>
+        </rows_receiver>
     </remote_servers>
 
     <zookeeper>

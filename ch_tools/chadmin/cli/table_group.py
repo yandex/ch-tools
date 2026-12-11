@@ -19,6 +19,7 @@ from cloup.constraints import (
 
 from ch_tools.chadmin.cli.chadmin_group import Chadmin
 from ch_tools.chadmin.internal.clickhouse_disks import CLICKHOUSE_PATH
+from ch_tools.chadmin.internal.reshard_rows import reshard_rows
 from ch_tools.chadmin.internal.system import match_ch_version
 from ch_tools.chadmin.internal.table import (
     attach_table,
@@ -54,6 +55,81 @@ FIELD_FORMATTERS = {
 def table_group() -> None:
     """Commands to manage tables."""
     pass
+
+
+@table_group.command("reshard")
+@option("--mode", required=True, type=Choice(["rows"]))
+@option("--cluster", required=True, help="Source cluster.")
+@option("--table", required=True, metavar="DB.LOCAL", help="Local source table.")
+@option(
+    "--target-distributed",
+    metavar="DB.DISTRIBUTED",
+    help="Distributed table pointing at the empty destination.",
+)
+@option("--target-cluster", help="Target cluster for a generated Distributed route.")
+@option(
+    "--target-table",
+    metavar="DB.LOCAL",
+    help="Local receiver table for the generated route.",
+)
+@option("--sharding-key", help="ClickHouse expression for the generated route.")
+@option(
+    "--resumable",
+    is_flag=True,
+    help="Stage and publish one target partition at a time. Repeat on the same host to resume.",
+)
+@option(
+    "-n",
+    "--dry-run",
+    is_flag=True,
+    help="Show the routing plan without inserting rows.",
+)
+@pass_context
+def reshard_command(
+    ctx: Context,
+    mode: str,
+    cluster: str,
+    table: str,
+    target_distributed: Optional[str],
+    target_cluster: Optional[str],
+    target_table: Optional[str],
+    sharding_key: Optional[str],
+    resumable: bool,
+    dry_run: bool,
+) -> None:
+    """Copy fixed history through the destination's Distributed engine.
+
+    Keep history, schemas and topology fixed. Use a new MergeTree or
+    ReplicatedMergeTree target without TTL and stop all other
+    writers, including materialized views. Drain pending inserts on every ingress
+    node before starting, including external or offline nodes. The command checks
+    the coordinator, reachable source nodes and all destination nodes.
+
+    Shards commit independently and a failed copy can leave partial data.
+    Run with visibility of all rows, policies, active queries and insert queues.
+    Use the same chadmin host for retries. Each load creates a marker in the
+    ClickHouse data directory under flags for the destination database and table
+    name across all routes from this host. An interrupted or unverified load
+    keeps its marker. Reconcile tagged queries, queues and stored rows before
+    clearing it and retrying against an empty target.
+
+    With --resumable, reserve local disk space for staging one partition on the
+    receivers. Allow CREATE/DROP TABLE and ALTER REPLACE PARTITION there.
+    Publication bypasses insert triggers and requires targets without dependents.
+    Keep the source, route and exclusively owned target fixed through recovery.
+    """
+    if mode == "rows":
+        reshard_rows(
+            ctx,
+            cluster,
+            table,
+            target_distributed,
+            dry_run,
+            target_cluster,
+            target_table,
+            sharding_key,
+            resumable,
+        )
 
 
 @table_group.command("get")
