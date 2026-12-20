@@ -178,3 +178,55 @@ def test_config_zookeeper(fs: Any, files: Any, result: Any) -> None:
         fs.create_file(file_path, contents=contents)
 
     assert ClickhouseConfig.load().zookeeper.is_empty() == result
+
+
+def test_config_optional_include_missing(fs: Any) -> None:
+    fs.create_file(
+        CLICKHOUSE_SERVER_CONFIG_PATH,
+        contents="""
+            <clickhouse>
+                <include_from>/etc/clickhouse-server/includes.xml</include_from>
+                <zookeeper incl="zookeeper-config" optional="true"/>
+            </clickhouse>
+            """,
+    )
+    fs.create_file(
+        "/etc/clickhouse-server/includes.xml",
+        contents="<clickhouse><other>value</other></clickhouse>",
+    )
+
+    config = ClickhouseConfig.load()
+    assert config.dump()["clickhouse"]["zookeeper"] == {
+        "@incl": "zookeeper-config",
+        "@optional": "true",
+    }
+
+
+def test_config_required_include_missing(fs: Any) -> None:
+    fs.create_file(
+        CLICKHOUSE_SERVER_CONFIG_PATH,
+        contents="""
+            <clickhouse>
+                <include_from>/etc/clickhouse-server/includes.xml</include_from>
+                <zookeeper incl="zookeeper-config"/>
+            </clickhouse>
+            """,
+    )
+    fs.create_file(
+        "/etc/clickhouse-server/includes.xml",
+        contents="<clickhouse><other>value</other></clickhouse>",
+    )
+
+    with pytest.raises(KeyError):
+        ClickhouseConfig.load()
+
+
+def test_config_skips_directories_in_configd(fs: Any) -> None:
+    fs.create_file(
+        CLICKHOUSE_SERVER_CONFIG_PATH,
+        contents="<clickhouse><path>/var/lib/clickhouse/</path></clickhouse>",
+    )
+    fs.create_dir("/etc/clickhouse-server/config.d/k8s-volume.xml")
+
+    config = ClickhouseConfig.load()
+    assert config.dump()["clickhouse"]["path"] == "/var/lib/clickhouse/"

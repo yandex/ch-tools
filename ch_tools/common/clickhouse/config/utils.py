@@ -20,6 +20,8 @@ def load_config(config_path: str, configd_dir: str = "config.d") -> Any:
     if os.path.exists(configd_path):
         for file in os.listdir(configd_path):
             file_path = os.path.join(configd_path, file)
+            if not os.path.isfile(file_path):
+                continue
             if file_path.endswith(".xml") or file_path.endswith(".yaml"):
                 _merge_configs(config, _load_config(file_path))
 
@@ -82,7 +84,10 @@ def _apply_config_directives(config_section: dict, include_config: dict) -> None
 
         include = item.get("@incl")
         if include:
-            config_section[key] = include_config[include]
+            if include in include_config:
+                config_section[key] = include_config[include]
+            elif item.get("@optional") not in ("true", True):
+                raise KeyError(include)
             continue
 
         _apply_config_directives(item, include_config)
