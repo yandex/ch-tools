@@ -424,7 +424,17 @@ Feature: chadmin partitions commands.
     chadmin data-store detach-object-storage-parts
     """
     And we start clickhouse on clickhouse01
-    And we execute command on clickhouse01
+    And we execute query on clickhouse01
+    """
+    SELECT
+        (SELECT count() FROM system.parts WHERE table='zero_copy_cleanup' AND active),
+        (SELECT count() FROM system.detached_parts WHERE table='zero_copy_cleanup' AND reason='broken-on-start')
+    """
+    Then we get query response
+    """
+    0\t1
+    """
+    When we execute command on clickhouse01
     """
     set -e
     chadmin zookeeper exists "/clickhouse/zero_copy/zero_copy_s3/31000000-0000-0000-0000-000000000001/$(cat /tmp/old-zero-copy-part)"
@@ -437,7 +447,7 @@ Feature: chadmin partitions commands.
     set -e
     old_part=$(cat /tmp/old-zero-copy-part)
     old_unique_id_path=$(cat /tmp/old-zero-copy-unique-id)
-    ! chadmin zookeeper exists "$old_unique_id_path"
+    if chadmin zookeeper exists "$old_unique_id_path"; then exit 1; fi
     chadmin zookeeper exists "/clickhouse/zero_copy/zero_copy_s3/31000000-0000-0000-0000-000000000001/$old_part"
     new_part=$(clickhouse client --query "SELECT name FROM system.parts WHERE table='zero_copy_cleanup' AND active")
     chadmin zookeeper exists "/clickhouse/zero_copy/zero_copy_s3/31000000-0000-0000-0000-000000000001/$new_part"
