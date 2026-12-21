@@ -1191,10 +1191,13 @@ def _drop_service_table(
 ) -> None:
     """Drop a service table on the shard, then remove unused Keeper roots.
 
-    The caller must serialize service-table recreation across the shard.
+    Remove leftover Keeper nodes of removed replicas so that recreating the table
+    at the same path does not leave the new replicas in read-only mode.
     """
     keeper_paths: set[str] = set()
-    if new_keeper_path is not None:
+    # Callers use a fresh UUID path when hosts are excluded. Their old roots must
+    # survive even while the excluded replicas are temporarily inactive.
+    if new_keeper_path is not None and not shard_has_decommissioned_hosts(ctx):
         new_keeper_path = format_path(ctx, new_keeper_path)
         keeper_paths.add(new_keeper_path)
         rows = execute_query(
