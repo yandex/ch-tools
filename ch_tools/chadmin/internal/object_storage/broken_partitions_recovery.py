@@ -313,7 +313,11 @@ def restore_recoverable_broken_part(
                     broken_part.info,
                     filename,
                     "unrecoverable",
-                    "file is not safely recoverable in v1",
+                    (
+                        "Packed part cannot be regenerated from local metadata"
+                        if filename == "data.packed"
+                        else "file is not safely recoverable in v1"
+                    ),
                 )
             )
 
