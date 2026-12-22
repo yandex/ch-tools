@@ -44,7 +44,13 @@ from ch_tools.chadmin.internal.utils import (
     execute_query_on_shard,
     get_table_function_for_scope,
 )
-from ch_tools.chadmin.internal.zookeeper import has_zk
+from ch_tools.chadmin.internal.zookeeper import (
+    delete_recursive,
+    format_path,
+    get_children,
+    has_zk,
+    zk_client,
+)
 from ch_tools.common import logging
 from ch_tools.common.backup import get_backups, get_missing_chs3_backups
 from ch_tools.common.clickhouse.client.clickhouse_client import (
@@ -1178,6 +1184,62 @@ def _insert_local_blobs_batch(
     )
 
 
+def _drop_service_table(
+    ctx: Context,
+    table_name: TableRef,
+    new_keeper_path: Optional[str],
+) -> None:
+    """Drop a service table on the shard, then remove unused Keeper roots.
+
+    Remove leftover Keeper nodes of removed replicas so that recreating the table
+    at the same path does not leave the new replicas in read-only mode.
+    """
+    keeper_paths: set[str] = set()
+    # Callers use a fresh UUID path when hosts are excluded. Their old roots must
+    # survive even while the excluded replicas are temporarily inactive.
+    if new_keeper_path is not None and not shard_has_decommissioned_hosts(ctx):
+        new_keeper_path = format_path(ctx, new_keeper_path)
+        keeper_paths.add(new_keeper_path)
+        rows = execute_query(
+            ctx,
+            "SELECT zookeeper_path FROM system.replicas "
+            "WHERE database = {db:String} AND table = {tbl:String}",
+            parameters={"db": table_name.database, "tbl": table_name.table},
+            format_="JSON",
+        )["data"]
+        keeper_paths.update(row["zookeeper_path"] for row in rows)
+
+    for keeper_path in keeper_paths:
+        if not keeper_path.startswith("/") or not keeper_path.strip("/"):
+            raise ValueError(f"Invalid service table Keeper path: {keeper_path!r}")
+
+    delete_table(ctx, table_name.database, table_name.table, shard=True)
+
+    if not keeper_paths:
+        return
+
+    with zk_client(ctx) as zk:
+        for keeper_path in sorted(keeper_paths):
+            replicas_path = f"{keeper_path}/replicas"
+            for replica in get_children(zk, replicas_path):
+                if zk.exists(f"{replicas_path}/{replica}/is_active"):
+                    if keeper_path == new_keeper_path:
+                        raise RuntimeError(
+                            f"Cannot remove service table Keeper path {keeper_path!r}: "
+                            f"replica {replica!r} is active"
+                        )
+                    logging.warning(
+                        "Retaining old service table Keeper path {}: replica {} is active",
+                        keeper_path,
+                        replica,
+                    )
+                    keeper_paths.remove(keeper_path)
+                    break
+
+        timeout = ctx.obj["config"]["clickhouse"]["drop_table_timeout"]
+        delete_recursive(zk, sorted(keeper_paths), delete_timeout=timeout)
+
+
 def _create_remote_blobs_table(
     ctx: Context,
     table_name: TableRef,
@@ -1186,20 +1248,15 @@ def _create_remote_blobs_table(
     replicated: bool,
     drop_existing_table: bool = False,
 ) -> None:
-    if drop_existing_table:
-        delete_table(
-            ctx,
-            table_name.database,
-            table_name.table,
-            shard=True,
-        )
-
     keeper_name = table_name.display
     if replicated and shard_has_decommissioned_hosts(ctx):
         keeper_name += f"_{uuid.uuid4().hex}"
+    keeper_path = f"{replica_zk_prefix}/{{shard}}/{keeper_name}"
+    if drop_existing_table:
+        _drop_service_table(ctx, table_name, keeper_path if replicated else None)
+
     engine = (
-        "ReplicatedMergeTree"
-        + f"({quote_string(replica_zk_prefix + '/{shard}/' + keeper_name)}, '{{replica}}')"
+        "ReplicatedMergeTree" + f"({quote_string(keeper_path)}, '{{replica}}')"
         if replicated
         else "MergeTree"
     )
@@ -1275,21 +1332,19 @@ def _create_space_usage_table(
     storage_policy: str,
     drop_existing_table: bool = True,
 ) -> None:
-    if drop_existing_table:
-        delete_table(
-            ctx,
-            space_usage_table_name.database,
-            space_usage_table_name.table,
-            shard=True,
-        )
-
+    replicated = has_zk()
     keeper_name = space_usage_table_name.display
     if drop_existing_table and shard_has_decommissioned_hosts(ctx):
         keeper_name += f"_{uuid.uuid4().hex}"
+    keeper_path = f"{replica_zk_prefix}/{{shard}}/{keeper_name}"
+    if drop_existing_table:
+        _drop_service_table(
+            ctx, space_usage_table_name, keeper_path if replicated else None
+        )
+
     engine = (
-        "ReplicatedMergeTree"
-        + f"({quote_string(replica_zk_prefix + '/{shard}/' + keeper_name)}, '{{replica}}')"
-        if has_zk()
+        "ReplicatedMergeTree" + f"({quote_string(keeper_path)}, '{{replica}}')"
+        if replicated
         else "MergeTree"
     )
 

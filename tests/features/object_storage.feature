@@ -814,6 +814,38 @@ Feature: chadmin object-storage commands
       TotalSize: 1
     """
 
+  Scenario Outline: Recreate a saved listing with a lost replica left in Keeper
+    When we execute query on clickhouse01
+    """
+    CREATE TABLE test.listing_objects_from_object_storage ON CLUSTER '{cluster}'
+    (last_modified DateTime, obj_path String, obj_size UInt64)
+    ENGINE = ReplicatedMergeTree('/_system/tables/{shard}/test.listing_objects_from_object_storage<suffix>', '{replica}')
+    ORDER BY (last_modified, obj_path)
+    """
+    And we execute command on clickhouse01
+    """
+    chadmin zookeeper create '/_system/tables/{shard}/test.listing_objects_from_object_storage<suffix>/replicas/removed-replica/is_lost' 1 --make-parents
+    """
+    And we execute command on clickhouse01
+    """
+    chadmin object-storage clean --dry-run --to-time 0h --keep-paths
+    """
+    Then ZooKeeper node /_system/tables/shard1/test.listing_objects_from_object_storage<suffix>/replicas/removed-replica is absent
+    When we execute query on clickhouse01
+    """
+    SELECT count() = 2 AND countIf(is_readonly) = 0
+    FROM clusterAllReplicas('{cluster}', system.replicas)
+    WHERE database = 'test' AND table = 'listing_objects_from_object_storage'
+    """
+    Then we get response
+    """
+    1
+    """
+    Examples:
+      | suffix                            |
+      |                                   |
+      | _11111111111111111111111111111111 |
+
   Scenario: Clean with permanently unavailable replica preserves saved remote listing table locally
     When we execute command on clickhouse01
     """
