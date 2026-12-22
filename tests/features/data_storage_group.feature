@@ -420,6 +420,38 @@ Feature: chadmin data-store commands
     ALTER TABLE `object_check_mode`.`data` ATTACH PARTITION ID '0'
     """
 
+  @require_version_26.12
+  Scenario Outline: Detect missing files in <storage> projections
+    When we execute queries on clickhouse01
+    """
+    CREATE TABLE default.projection_check
+    (
+        id UInt64,
+        PROJECTION p (SELECT id ORDER BY id)
+    )
+    ENGINE = MergeTree ORDER BY id
+    SETTINGS storage_policy = 'object_storage', min_bytes_for_full_part_storage = <min_bytes>;
+    INSERT INTO default.projection_check SELECT number FROM numbers(3);
+    """
+    And we remove s3 object for active part file p.proj/<filename> from table default.projection_check on clickhouse01
+    When we execute command on clickhouse01
+    """
+    chadmin --format yaml data-store detect-broken-partitions --restore-recoverable --max-broken-parts-percentage 100
+    """
+    Then we get response contains
+    """
+        - name: p.proj/<filename>
+          check: missing
+          recoverable: false
+          action: unrecoverable
+          action_detail: Projection files are not restored
+    """
+
+    Examples:
+    | storage | min_bytes  | filename    |
+    | Full    | 0          | count.txt   |
+    | Packed  | 1073741824 | data.packed |
+
   Scenario Outline: Restore recoverable <filename> file for broken object storage part.
     When we execute queries on clickhouse01
     """

@@ -1,3 +1,4 @@
+# pylint: disable=too-many-lines
 from __future__ import annotations
 
 import os
@@ -200,41 +201,46 @@ def find_broken_parts(
         mode,
     )
 
-    for path, _, files in os.walk(root_path):
-        part_info = active_parts_by_path.get(f"{path}/")
+    for part_path, directories, _ in os.walk(root_path):
+        part_info = active_parts_by_path.get(f"{part_path}/")
         if part_info is None:
             continue
-        checked_part_paths.add(path)
+        # Traverse this subtree separately, keeping projection files under their parent part.
+        directories.clear()
+        checked_part_paths.add(part_path)
 
-        for file in files:
-            metadata_path = Path(path) / file
-            try:
-                metadata = S3ObjectLocalMetaData.from_file(metadata_path)
-            except Exception as e:
-                logging.error(
-                    "Failed to read object metadata {}: {!r}", metadata_path, e
-                )
-                continue
-
-            for object_info in metadata.objects:
-                objects_checked_by_path[path] = objects_checked_by_path.get(path, 0) + 1
-                check = checker.inspect(object_info)
-                if check.status == ObjectCheckStatus.OK:
+        for path, _, files in os.walk(part_path):
+            for file in files:
+                metadata_path = Path(path) / file
+                try:
+                    metadata = S3ObjectLocalMetaData.from_file(metadata_path)
+                except Exception as e:
+                    logging.error(
+                        "Failed to read object metadata {}: {!r}", metadata_path, e
+                    )
                     continue
 
-                broken_part = broken_parts_by_path.setdefault(
-                    path,
-                    BrokenPart(path=path, info=part_info, object_issues=[]),
-                )
-                broken_part.object_issues.append(
-                    ObjectIssue(
-                        filename=file,
-                        metadata_path=metadata_path,
-                        metadata=metadata,
-                        object_info=object_info,
-                        check=check,
+                for object_info in metadata.objects:
+                    objects_checked_by_path[part_path] = (
+                        objects_checked_by_path.get(part_path, 0) + 1
                     )
-                )
+                    check = checker.inspect(object_info)
+                    if check.status == ObjectCheckStatus.OK:
+                        continue
+
+                    broken_part = broken_parts_by_path.setdefault(
+                        part_path,
+                        BrokenPart(path=part_path, info=part_info, object_issues=[]),
+                    )
+                    broken_part.object_issues.append(
+                        ObjectIssue(
+                            filename=str(metadata_path.relative_to(part_path)),
+                            metadata_path=metadata_path,
+                            metadata=metadata,
+                            object_info=object_info,
+                            check=check,
+                        )
+                    )
 
     for path, broken_part in broken_parts_by_path.items():
         broken_part.objects_checked = objects_checked_by_path[path]
@@ -274,7 +280,16 @@ def restore_recoverable_broken_part(
     for filename, missing_objects in sorted(missing_by_file.items()):
         if filename in supported_attach_files:
             continue
-        if all(item.object_info.size == 0 for item in missing_objects):
+        if _is_projection_file(filename):
+            report.append(
+                make_restore_report(
+                    broken_part.info,
+                    filename,
+                    "unrecoverable",
+                    "Projection files are not restored",
+                )
+            )
+        elif all(item.object_info.size == 0 for item in missing_objects):
             report.extend(
                 restore_empty_objects(
                     broken_part.info, missing_objects, s3_client, bucket
@@ -914,11 +929,17 @@ def _aggregate_action(actions: List[Dict[str, Any]]) -> str:
     return statuses[-1]
 
 
+def _is_projection_file(filename: str) -> bool:
+    return any(part.endswith(".proj") for part in Path(filename).parts[:-1])
+
+
 def _file_is_recoverable(
     part_info: BrokenPartInfo,
     filename: str,
     issues: List[ObjectIssue],
 ) -> bool:
+    if _is_projection_file(filename):
+        return False
     if any(issue.check.status != ObjectCheckStatus.MISSING for issue in issues):
         return False
     if all(issue.object_info.size == 0 for issue in issues):
