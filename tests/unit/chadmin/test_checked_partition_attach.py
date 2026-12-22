@@ -580,16 +580,15 @@ def test_attach_failure_restores_reason_prefix(tmp_path: Path) -> None:
     assert report[0]["action"] == "attach-failed"
 
 
+@pytest.mark.parametrize("lock_metadata_file", ["checksums.txt", "data.packed"])
 def test_old_zero_copy_locks_are_deleted_after_successful_attach(
-    tmp_path: Path,
+    tmp_path: Path, lock_metadata_file: str
 ) -> None:
     detached = tmp_path / "detached"
     source = detached / "broken-on-start_all_1_1_0"
     unprefixed = detached / "all_2_2_0"
-    write_metadata(source, "prefix/good")
-    write_metadata(source, "prefix/good", filename="checksums.txt")
-    write_metadata(unprefixed, "prefix/unprefixed")
-    write_metadata(unprefixed, "prefix/unprefixed", filename="checksums.txt")
+    write_metadata(source, "prefix/good", filename=lock_metadata_file)
+    write_metadata(unprefixed, "prefix/unprefixed", filename=lock_metadata_file)
     parts = [
         # system.detached_parts.name is the directory name, not the parsed
         # logical part name.
