@@ -193,7 +193,8 @@ def _is_part(path: Path, part_name: str) -> bool:
     if part_name.startswith("tmp_"):
         return True
     return bool(PART_NAME_RE.fullmatch(part_name)) and (
-        (path / "checksums.txt").is_file() and (path / "columns.txt").is_file()
+        (path / "data.packed").is_file()
+        or ((path / "checksums.txt").is_file() and (path / "columns.txt").is_file())
     )
 
 
