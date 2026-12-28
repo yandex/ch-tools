@@ -137,6 +137,10 @@ def test_remote_password_uses_request_body_and_stdin() -> None:
             "ch_tools.common.clickhouse.client.client_config._config_path",
             return_value=None,
         ),
+        patch(
+            "ch_tools.common.clickhouse.client.client_config._client_version",
+            return_value="26.12.3.7",
+        ),
         patch("subprocess.Popen") as popen,
     ):
         process = popen.return_value.__enter__.return_value
