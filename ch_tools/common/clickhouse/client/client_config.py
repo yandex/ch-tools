@@ -16,6 +16,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 from ch_tools.common.utils import version_ge
 
+_PASSWORD_ENV = "CLICKHOUSE_PASSWORD"
 _CLIENT_VERSIONS: Dict[tuple, str] = {}
 
 
@@ -27,11 +28,7 @@ def _client_version(env: Dict[str, str]) -> str:
     info = os.stat(executable)
     fingerprint = hashlib.sha256(
         repr(
-            sorted(
-                (key, value)
-                for key, value in env.items()
-                if key != "CLICKHOUSE_PASSWORD"
-            )
+            sorted((key, value) for key, value in env.items() if key != _PASSWORD_ENV)
         ).encode()
     ).digest()
     key = (
@@ -47,7 +44,7 @@ def _client_version(env: Dict[str, str]) -> str:
     if version is None:
         result = subprocess.run(
             [executable, "--version"],
-            env={k: v for k, v in env.items() if k != "CLICKHOUSE_PASSWORD"},
+            env={k: v for k, v in env.items() if k != _PASSWORD_ENV},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=True,
@@ -145,6 +142,36 @@ def _password_xml(key: str, password: str, expand: bool = True) -> str:
     return f"<{key}>{value}</{key}>"
 
 
+def _password_args(
+    password: Optional[str], password_key: str, env: Dict[str, str]
+) -> Tuple[List[str], List[str]]:
+    """Return client args and config properties, replacing the env password in place."""
+    args: List[str] = []
+    properties: List[str] = []
+    env_key = f"{password_key}_env"
+    has_password = password is not None or _PASSWORD_ENV in env
+    literal = has_password and version_ge(_client_version(env), "26.12")
+    if password is not None and literal:
+        # The unique attribute prevents merging with native connections.
+        properties.append(
+            f'<connections_credentials><connection id="{password_key}">'
+            f"<name>{password_key}</name>"
+            f"{_password_xml('password', password, expand=False)}"
+            "</connection></connections_credentials>"
+        )
+        args.extend(("--connection", password_key))
+    elif password is not None:
+        properties.append(_password_xml(password_key, password))
+        args.extend(("--password", "${" + password_key + "}"))
+    if _PASSWORD_ENV in env and not literal:
+        try:
+            properties.append(_password_xml(env_key, env[_PASSWORD_ENV]))
+        except ValueError:
+            properties.append(f"<{env_key}>${{{env_key}}}</{env_key}>")
+        env[_PASSWORD_ENV] = "${" + env_key + "}"
+    return args, properties
+
+
 @contextmanager
 def client_config(
     password: Optional[str],
@@ -160,30 +187,8 @@ def client_config(
     passed as a private named connection and the env password is left as is.
     """
     env = os.environ.copy()
-    args: List[str] = []
-    properties = []
     password_key = f"ch_tools_{uuid4().hex}"
-    env_key = f"{password_key}_env"
-    has_password = password is not None or "CLICKHOUSE_PASSWORD" in env
-    literal = has_password and version_ge(_client_version(env), "26.12")
-    if password is not None and literal:
-        # The unique attribute prevents merging with native connections.
-        properties.append(
-            f'<connections_credentials><connection id="{password_key}">'
-            f"<name>{password_key}</name>"
-            f"{_password_xml('password', password, expand=False)}"
-            "</connection></connections_credentials>"
-        )
-        args.extend(("--connection", password_key))
-    elif password is not None:
-        properties.append(_password_xml(password_key, password))
-        args.extend(("--password", "${" + password_key + "}"))
-    if "CLICKHOUSE_PASSWORD" in env and not literal:
-        try:
-            properties.append(_password_xml(env_key, env["CLICKHOUSE_PASSWORD"]))
-        except ValueError:
-            properties.append(f"<{env_key}>${{{env_key}}}</{env_key}>")
-        env["CLICKHOUSE_PASSWORD"] = "${" + env_key + "}"
+    args, properties = _password_args(password, password_key, env)
     if not properties:
         yield args, env, ()
         return
