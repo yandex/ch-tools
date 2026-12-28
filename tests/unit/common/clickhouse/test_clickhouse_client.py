@@ -9,6 +9,7 @@ import traceback
 from pathlib import Path
 from textwrap import dedent
 from typing import Optional
+from xml.etree import ElementTree
 
 import pytest
 
@@ -169,6 +170,36 @@ def test_tcp_credentials_use_private_config(
         assert not Path(result["config_path"]).parent.exists()
     else:
         assert result["config_path"] is None
+
+
+@pytest.mark.parametrize(
+    "password,inherited",
+    [(None, "env-secret"), ("", "env-secret"), ("${user} <&>", None)],
+)
+def test_client_config_without_property_references(
+    client_process: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    password: Optional[str],
+    inherited: Optional[str],
+) -> None:
+    """Pass a literal password as a private connection since ClickHouse 26.12."""
+    monkeypatch.setenv("TEST_CLIENT_VERSION", "26.12.3.7")
+    if inherited is not None:
+        monkeypatch.setenv("CLICKHOUSE_PASSWORD", inherited)
+    with client_config(password) as (args, env, _descriptors):
+        assert env.get("CLICKHOUSE_PASSWORD") == inherited
+        if password is None:
+            assert not args
+            return
+        name = args[-1]
+        assert args == ["--config-file", args[1], "--connection", name]
+        fragment = Path(args[1]).with_suffix(".d") / f"{name}.xml"
+        connection = ElementTree.parse(fragment).find(
+            f"connections_credentials/connection[@id='{name}']"
+        )
+        assert connection is not None
+        assert connection.findtext("name") == name
+        assert connection.findtext("password") == password
 
 
 def test_client_config_mirrors_all_entries(client_process: Path) -> None:

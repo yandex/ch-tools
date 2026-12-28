@@ -21,6 +21,9 @@ TCP/TLS credentials are passed to `clickhouse-client` through unique configurati
 properties backed by an anonymous file (`0600`). Arguments and environment contain
 only property references; stdin carries SQL. A private directory mirrors the
 original config and fragment names, leaving selection and merging to ClickHouse.
+Since ClickHouse 26.12, which has no property references, an explicit password is
+passed as a private named connection, which disables the native
+`connections_credentials` entry of the host, and `CLICKHOUSE_PASSWORD` is inherited as is.
 The descriptor and directory are cleaned up after the client exits, including
 failures and interruption. Errors report the exit code without potentially
 sensitive stderr.
