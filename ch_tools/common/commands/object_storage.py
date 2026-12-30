@@ -472,6 +472,17 @@ def _get_table_name(
     return TableRef(config["database"], f"{base_name}_{table_uuid}_{timestamp}")
 
 
+def _get_insert_select_query_settings(timeout: int) -> Dict[str, Any]:
+    if timeout <= 0:
+        raise ValueError("antijoin_timeout must be positive")
+
+    return {
+        "receive_timeout": timeout,
+        # Leave time for cancellation and the error response before the HTTP timeout.
+        "max_execution_time": timeout * 0.99,
+    }
+
+
 @contextmanager
 def _get_blobs_tables(
     ctx: Context,
@@ -548,7 +559,7 @@ def _local_blobs_table(
             local_blobs_query = _get_fill_local_blobs_table_query()
 
             timeout = config["antijoin_timeout"]
-            query_settings = {"receive_timeout": timeout, "max_execution_time": 0}
+            query_settings = _get_insert_select_query_settings(timeout)
             execute_query(
                 ctx,
                 local_blobs_query,
@@ -828,7 +839,7 @@ def _collect_orphaned_blobs(
     logging.info("Antijoin query: {}", str(antijoin_query))
 
     timeout = config["antijoin_timeout"]
-    query_settings = {"receive_timeout": timeout, "max_execution_time": 0}
+    query_settings = _get_insert_select_query_settings(timeout)
     execute_query(
         ctx,
         antijoin_query,
@@ -877,7 +888,7 @@ def _collect_space_usage(
 
     # TODO: should probably use different setting for timeout
     timeout = config["antijoin_timeout"]
-    query_settings = {"receive_timeout": timeout, "max_execution_time": 0}
+    query_settings = _get_insert_select_query_settings(timeout)
     for query in space_usage_queries:
         execute_query(
             ctx,
@@ -905,6 +916,8 @@ def _collect_space_usage(
             **table_ref_parameters(space_usage_table),
             **table_ref_parameters(space_usage_table_new, "src_"),
         },
+        timeout=timeout,
+        settings=query_settings,
     )
     delete_table(
         ctx, space_usage_table_new.database, space_usage_table_new.table, shard=True
