@@ -1,3 +1,4 @@
+import subprocess
 from http import HTTPStatus
 from typing import Any, Tuple, Type, Union
 
@@ -24,7 +25,7 @@ def is_transient_error(exc: BaseException) -> bool:
     """
     Determine if an error is transient and can be retried.
     """
-    # Network-related errors are retryable
+    # Network errors and native-client timeouts are retryable.
     if isinstance(
         exc,
         (
@@ -32,6 +33,7 @@ def is_transient_error(exc: BaseException) -> bool:
             requests.exceptions.Timeout,
             requests.exceptions.ReadTimeout,
             requests.exceptions.ChunkedEncodingError,
+            subprocess.TimeoutExpired,
         ),
     ):
         return True
