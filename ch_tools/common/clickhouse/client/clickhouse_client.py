@@ -155,6 +155,8 @@ class ClickhouseClient:  # pylint: disable=too-many-instance-attributes
         self,
         query: Optional[Query],
         format_: Optional[str],
+        timeout: Optional[int],
+        per_query_settings: Dict[str, Any],
         host: str,
         port: ClickhousePort,
         parameters: Dict[str, str],
@@ -174,13 +176,17 @@ class ClickhouseClient:  # pylint: disable=too-many-instance-attributes
             cmd.extend(("--user", self.user))
         if port == ClickhousePort.TCP_SECURE:
             cmd.append("--secure")
+        setting_args = [
+            f"--{key}={value}"
+            for key, value in {**self._settings, **per_query_settings}.items()
+        ]
         with client_config(self.password) as (config_args, env, pass_fds):
             cmd.extend(config_args)
             parameter_args = [
                 f"--param_{key}={value}" for key, value in parameters.items()
             ]
             with subprocess.Popen(
-                [*cmd, *parameter_args],
+                [*cmd, *setting_args, *parameter_args],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -189,7 +195,7 @@ class ClickhouseClient:  # pylint: disable=too-many-instance-attributes
             ) as proc:
                 try:
                     stdout, _stderr = proc.communicate(
-                        input=query.render(masked=False).encode()
+                        input=query.render(masked=False).encode(), timeout=timeout
                     )
                 except BaseException:
                     while True:
@@ -375,7 +381,9 @@ class ClickhouseClient:  # pylint: disable=too-many-instance-attributes
                 port,
                 encoded,
             )
-        return self._execute_tcp(query, format_, host, port, encoded)
+        return self._execute_tcp(
+            query, format_, timeout, per_query_settings, host, port, encoded
+        )
 
     def query_json_data(
         self: Self,

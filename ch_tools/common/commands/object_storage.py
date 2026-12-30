@@ -472,6 +472,18 @@ def _get_table_name(
     return TableRef(config["database"], f"{base_name}_{table_uuid}_{timestamp}")
 
 
+def _get_insert_select_query_settings(timeout: int) -> Dict[str, Any]:
+    if timeout <= 0:
+        raise ValueError("antijoin_timeout must be positive")
+
+    return {
+        "receive_timeout": timeout,
+        # Leave time for cancellation and the error response before the HTTP timeout.
+        "max_execution_time": timeout * 0.99,
+        "timeout_overflow_mode": "throw",
+    }
+
+
 @contextmanager
 def _get_blobs_tables(
     ctx: Context,
@@ -548,7 +560,7 @@ def _local_blobs_table(
             local_blobs_query = _get_fill_local_blobs_table_query()
 
             timeout = config["antijoin_timeout"]
-            query_settings = {"receive_timeout": timeout, "max_execution_time": 0}
+            query_settings = _get_insert_select_query_settings(timeout)
             execute_query(
                 ctx,
                 local_blobs_query,
@@ -828,7 +840,7 @@ def _collect_orphaned_blobs(
     logging.info("Antijoin query: {}", str(antijoin_query))
 
     timeout = config["antijoin_timeout"]
-    query_settings = {"receive_timeout": timeout, "max_execution_time": 0}
+    query_settings = _get_insert_select_query_settings(timeout)
     execute_query(
         ctx,
         antijoin_query,
@@ -864,51 +876,49 @@ def _collect_space_usage(
         storage_policy=config["storage_policy"],
         drop_existing_table=True,
     )
-    # This table should always exist and store data from the previous run
-    _create_space_usage_table(
-        ctx,
-        space_usage_table_name=space_usage_table,
-        replica_zk_prefix=config["zk_path_prefix"],
-        storage_policy=config["storage_policy"],
-        drop_existing_table=False,
-    )
-
-    space_usage_queries = _get_fill_space_usage_query(ctx)
-
-    # TODO: should probably use different setting for timeout
-    timeout = config["antijoin_timeout"]
-    query_settings = {"receive_timeout": timeout, "max_execution_time": 0}
-    for query in space_usage_queries:
-        execute_query(
+    try:
+        # This table should always exist and store data from the previous run
+        _create_space_usage_table(
             ctx,
-            query,
-            parameters={
-                **table_ref_parameters(local_blobs_table, "local_"),
-                **table_ref_parameters(orphaned_blobs_table, "orphaned_"),
-                **table_ref_parameters(space_usage_table_new, "dst_"),
-            },
-            timeout=timeout,
-            settings=query_settings,
+            space_usage_table_name=space_usage_table,
+            replica_zk_prefix=config["zk_path_prefix"],
+            storage_policy=config["storage_policy"],
+            drop_existing_table=False,
         )
 
-    settings = " SETTINGS alter_sync=1" if shard_has_decommissioned_hosts(ctx) else ""
-    execute_query(
-        ctx,
-        f"TRUNCATE TABLE {{db:Identifier}}.{{tbl:Identifier}} SYNC{settings}",
-        parameters=table_ref_parameters(space_usage_table),
-        format_=None,
-    )
-    execute_query(
-        ctx,
-        "INSERT INTO {db:Identifier}.{tbl:Identifier} SELECT * FROM {src_db:Identifier}.{src_tbl:Identifier}",
-        parameters={
-            **table_ref_parameters(space_usage_table),
-            **table_ref_parameters(space_usage_table_new, "src_"),
-        },
-    )
-    delete_table(
-        ctx, space_usage_table_new.database, space_usage_table_new.table, shard=True
-    )
+        space_usage_queries = _get_fill_space_usage_query(ctx)
+
+        # TODO: should probably use different setting for timeout
+        timeout = config["antijoin_timeout"]
+        query_settings = _get_insert_select_query_settings(timeout)
+        for query in space_usage_queries:
+            execute_query(
+                ctx,
+                query,
+                parameters={
+                    **table_ref_parameters(local_blobs_table, "local_"),
+                    **table_ref_parameters(orphaned_blobs_table, "orphaned_"),
+                    **table_ref_parameters(space_usage_table_new, "dst_"),
+                },
+                timeout=timeout,
+                settings=query_settings,
+            )
+
+        execute_query(
+            ctx,
+            f"ALTER TABLE {{db:Identifier}}.{{tbl:Identifier}} REPLACE PARTITION ID 'all' FROM {space_usage_table_new.sql}",
+            parameters=table_ref_parameters(space_usage_table),
+            timeout=timeout,
+            settings={
+                **query_settings,
+                "alter_sync": 1 if shard_has_decommissioned_hosts(ctx) else 2,
+            },
+            format_=None,
+        )
+    finally:
+        delete_table(
+            ctx, space_usage_table_new.database, space_usage_table_new.table, shard=True
+        )
 
 
 def _object_list_generator(
