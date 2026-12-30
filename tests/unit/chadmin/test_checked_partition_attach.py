@@ -867,7 +867,7 @@ def test_detect_range_keeps_healthy_parts_and_skips_unsupported_responses(
 ) -> None:
     (tmp_path / "columns.txt").write_text("5\n1 3\n3 prefix/object\n0\n0\n")
     info = broken_partitions_recovery.BrokenPartInfo(
-        "db", "table", "all", "all_1_1_0", "Wide", 1, "LZ4"
+        "db", "table", "all", "all_1_1_0", "Wide", 1, "LZ4", "MergeTree"
     )
     monkeypatch.setattr(
         broken_partitions_recovery,

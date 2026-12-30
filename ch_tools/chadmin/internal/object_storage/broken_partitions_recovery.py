@@ -54,6 +54,7 @@ class BrokenPartInfo:
     part_type: str
     rows: int
     default_compression_codec: str
+    engine: str
 
     @property
     def table_id(self) -> str:
@@ -133,6 +134,12 @@ def restore_recoverable_broken_partitions(
             for recovery_result in recovery_results
             if recovery_result.has_unresolved and not recovery_result.attach_files
         ]
+        if attach_requests or detach_unrecoverable or reattach_unrecoverable:
+            unsafe_detach_reports = get_unsafe_detach_reports(partition_broken_parts)
+            if unsafe_detach_reports:
+                result.extend(unsafe_detach_reports)
+                continue
+
         partition_reattached: Optional[bool] = None
         attach_reports: List[Dict[str, Any]] = []
         if attach_requests:
@@ -178,6 +185,24 @@ def group_broken_parts_by_partition(
         )
         result.setdefault(partition_key, []).append(broken_part)
     return result
+
+
+def get_unsafe_detach_reports(broken_parts: List[BrokenPart]) -> List[Dict[str, Any]]:
+    reports = []
+    for part in broken_parts:
+        if part.info.engine.startswith("Replicated"):
+            continue
+        for filename in sorted({issue.filename for issue in part.object_issues}):
+            if Path(filename).name == "data.packed" and _is_projection_file(filename):
+                reports.append(
+                    make_restore_report(
+                        part.info,
+                        filename,
+                        "detach_skipped",
+                        "DETACH skipped: a broken Packed projection can cause data loss in MergeTree",
+                    )
+                )
+    return reports
 
 
 def find_broken_parts(
@@ -918,7 +943,13 @@ def _aggregate_action(actions: List[Dict[str, Any]]) -> str:
     if not actions:
         return "none"
     statuses = [action["status"] for action in actions]
-    partition_actions = {"detached", "detach_failed", "reattached", "reattach_failed"}
+    partition_actions = {
+        "detached",
+        "detach_failed",
+        "reattached",
+        "reattach_failed",
+        "detach_skipped",
+    }
     partition_statuses = [status for status in statuses if status in partition_actions]
     if partition_statuses:
         return partition_statuses[-1]
@@ -963,6 +994,7 @@ def get_active_parts_by_path(ctx: Context) -> Dict[str, BrokenPartInfo]:
             part_type=part["part_type"],
             rows=int(part["rows"]),
             default_compression_codec=part["default_compression_codec"],
+            engine=part["engine"],
         )
         for part in list_parts(ctx, active=True)
     }
