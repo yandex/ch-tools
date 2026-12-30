@@ -290,6 +290,29 @@ Feature: Recover data from broken detached object-storage parts
     2\t[]
     """
 
+  @require_version_26.12
+  Scenario: Reject recovery of a Packed part
+    When we execute queries on clickhouse01
+    """
+    CREATE TABLE default.packed_recovery (id UInt64)
+    ENGINE = MergeTree
+    ORDER BY tuple()
+    SETTINGS storage_policy = 'object_storage',
+        min_bytes_for_full_part_storage = 1073741824;
+
+    INSERT INTO default.packed_recovery VALUES (1);
+    ALTER TABLE default.packed_recovery DETACH PARTITION tuple();
+    """
+    When we try to execute command on clickhouse01
+    """
+    PART_NAME=$(clickhouse client --query "SELECT name FROM system.detached_parts WHERE database = 'default' AND table = 'packed_recovery'")
+    chadmin part recover --database default --table packed_recovery --name "$PART_NAME"
+    """
+    Then it fails with response contains
+    """
+    Part recovery does not support Packed parts:
+    """
+
   @require_version_25.8
   Scenario Outline: Reject a detached part without required <filename>
     When we execute queries on clickhouse01

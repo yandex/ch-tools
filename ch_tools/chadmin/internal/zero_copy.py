@@ -113,9 +113,13 @@ def generate_zero_copy_lock_tasks(
         )
 
 
-def _get_first_checksums_blob_path(object_storage_prefix: str, part: dict) -> str:
-    checksums_path = os.path.join(part["path"], "checksums.txt")
-    metadata = S3ObjectLocalMetaData.from_file(Path(checksums_path))
+def _get_first_part_blob_path(object_storage_prefix: str, part: dict) -> str:
+    part_path = Path(part["path"])
+    # Match ClickHouse's storage detection: data.packed takes precedence.
+    metadata_path = part_path / "data.packed"
+    if not metadata_path.is_file():
+        metadata_path = part_path / "checksums.txt"
+    metadata = S3ObjectLocalMetaData.from_file(metadata_path)
 
     if metadata.has_full_object_key():
         if not metadata.objects[0].key.startswith(object_storage_prefix):
@@ -129,7 +133,7 @@ def _get_first_checksums_blob_path(object_storage_prefix: str, part: dict) -> st
 
 def get_zero_copy_lock_unique_id(object_storage_prefix: str, part: dict) -> str:
     """Return the remote part identifier used in a zero-copy lock path."""
-    return _get_first_checksums_blob_path(object_storage_prefix, part).replace("/", "_")
+    return _get_first_part_blob_path(object_storage_prefix, part).replace("/", "_")
 
 
 def _get_zero_copy_lock_info(

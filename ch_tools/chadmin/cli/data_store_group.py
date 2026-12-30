@@ -23,6 +23,7 @@ from ch_tools.chadmin.internal.object_storage.broken_partitions_recovery import 
     detach_broken_partition,
     ensure_actions_are_safe,
     find_broken_parts,
+    get_unsafe_detach_reports,
     group_broken_parts_by_partition,
     make_partition_action_report,
     make_partition_reports,
@@ -582,6 +583,12 @@ def detect_broken_partitions(
                 part_info.partition_id,
             )
             if detach or reattach:
+                unsafe_detach_reports = get_unsafe_detach_reports(
+                    partition_broken_parts
+                )
+                if unsafe_detach_reports:
+                    action_reports.extend(unsafe_detach_reports)
+                    continue
                 success = detach_broken_partition(ctx, part_info, reattach=reattach)
                 action_reports.append(
                     make_partition_action_report(

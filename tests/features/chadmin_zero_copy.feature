@@ -69,7 +69,7 @@ Feature: chadmin zero-copy related zookeeper commands.
       |                                                                                                                                 | clickhouse01.ch_tools_test  | clickhouse01.ch_tools_test |
 
 
-  Scenario: Create zero-copy lock options for all tables in database
+  Scenario Outline: Create zero-copy lock options for <storage> tables in database
     When we execute queries on clickhouse01
     """
     DROP DATABASE IF EXISTS test ON CLUSTER 'cluster'; 
@@ -77,12 +77,12 @@ Feature: chadmin zero-copy related zookeeper commands.
 
     CREATE TABLE test.table_01 UUID '10000000-0000-0000-0000-000000000001' ON CLUSTER 'cluster' (n Int32)
     ENGINE = ReplicatedMergeTree('/tables/table_01', '{replica}') PARTITION BY n ORDER BY n
-    SETTINGS storage_policy='object_storage',allow_remote_fs_zero_copy_replication=1;
+    SETTINGS storage_policy='object_storage',allow_remote_fs_zero_copy_replication=1<storage_settings>;
     INSERT INTO test.table_01 SELECT number FROM numbers(2);
 
     CREATE TABLE test.table_02 UUID '10000000-0000-0000-0000-000000000002' ON CLUSTER 'cluster' (n Int32)
     ENGINE = ReplicatedMergeTree('/tables/table_02', '{replica}') PARTITION BY n ORDER BY n
-    SETTINGS storage_policy='object_storage',allow_remote_fs_zero_copy_replication=1;
+    SETTINGS storage_policy='object_storage',allow_remote_fs_zero_copy_replication=1<storage_settings>;
     INSERT INTO test.table_02 SELECT number FROM numbers(2);
 
     CREATE TABLE test.table_03 ON CLUSTER 'cluster' (n Int32)
@@ -130,6 +130,15 @@ Feature: chadmin zero-copy related zookeeper commands.
     """
     /clickhouse01.ch_tools_test
     """
+
+    Examples:
+    | storage | storage_settings |
+    | Full    |                  |
+
+    @require_version_26.12
+    Examples:
+    | storage | storage_settings                               |
+    | Packed  | , min_bytes_for_full_part_storage = 1073741824 |
 
   Scenario Outline: Create zero-copy lock for part or partition
     When we execute queries on clickhouse01

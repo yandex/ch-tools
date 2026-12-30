@@ -398,7 +398,7 @@ Feature: chadmin partitions commands.
     1\t1\t0
     """
 
-  Scenario: Remove old zero-copy locks after attaching a quarantined partition.
+  Scenario Outline: Remove old zero-copy locks after attaching a quarantined <storage> partition.
     When we execute queries on clickhouse01
     """
     DROP TABLE IF EXISTS zero_copy_cleanup ON CLUSTER 'cluster' SYNC;
@@ -406,7 +406,7 @@ Feature: chadmin partitions commands.
     ENGINE=ReplicatedMergeTree('/tables/zero_copy_cleanup', '{replica}')
     PARTITION BY tuple()
     ORDER BY id
-    SETTINGS storage_policy='object_storage', allow_remote_fs_zero_copy_replication=1;
+    SETTINGS storage_policy='object_storage', allow_remote_fs_zero_copy_replication=1<storage_settings>;
     INSERT INTO zero_copy_cleanup VALUES (1), (2), (3);
     """
     And we execute command on clickhouse01
@@ -424,7 +424,17 @@ Feature: chadmin partitions commands.
     chadmin data-store detach-object-storage-parts
     """
     And we start clickhouse on clickhouse01
-    And we execute command on clickhouse01
+    And we execute query on clickhouse01
+    """
+    SELECT
+        (SELECT count() FROM system.parts WHERE table='zero_copy_cleanup' AND active),
+        (SELECT count() FROM system.detached_parts WHERE table='zero_copy_cleanup' AND reason='broken-on-start')
+    """
+    Then we get query response
+    """
+    0\t1
+    """
+    When we execute command on clickhouse01
     """
     set -e
     chadmin zookeeper exists "/clickhouse/zero_copy/zero_copy_s3/31000000-0000-0000-0000-000000000001/$(cat /tmp/old-zero-copy-part)"
@@ -437,7 +447,7 @@ Feature: chadmin partitions commands.
     set -e
     old_part=$(cat /tmp/old-zero-copy-part)
     old_unique_id_path=$(cat /tmp/old-zero-copy-unique-id)
-    ! chadmin zookeeper exists "$old_unique_id_path"
+    if chadmin zookeeper exists "$old_unique_id_path"; then exit 1; fi
     chadmin zookeeper exists "/clickhouse/zero_copy/zero_copy_s3/31000000-0000-0000-0000-000000000001/$old_part"
     new_part=$(clickhouse client --query "SELECT name FROM system.parts WHERE table='zero_copy_cleanup' AND active")
     chadmin zookeeper exists "/clickhouse/zero_copy/zero_copy_s3/31000000-0000-0000-0000-000000000001/$new_part"
@@ -450,3 +460,12 @@ Feature: chadmin partitions commands.
     """
     3
     """
+
+    Examples:
+    | storage | storage_settings |
+    | Full    |                  |
+
+    @require_version_26.12
+    Examples:
+    | storage | storage_settings                               |
+    | Packed  | , min_bytes_for_full_part_storage = 1073741824 |

@@ -420,6 +420,82 @@ Feature: chadmin data-store commands
     ALTER TABLE `object_check_mode`.`data` ATTACH PARTITION ID '0'
     """
 
+  @require_version_26.12
+  Scenario Outline: Report an unrecoverable <filename> in a <storage> part
+    When we execute queries on clickhouse01
+    """
+    CREATE TABLE default.unrecoverable_part
+    (
+        id UInt64,
+        PROJECTION p (SELECT id ORDER BY id)
+    )
+    ENGINE = MergeTree ORDER BY id
+    SETTINGS storage_policy = 'object_storage', min_bytes_for_full_part_storage = <min_bytes>;
+    INSERT INTO default.unrecoverable_part SELECT number FROM numbers(3);
+    """
+    And we remove s3 object for active part file <filename> from table default.unrecoverable_part on clickhouse01
+    When we execute command on clickhouse01
+    """
+    chadmin --format yaml data-store detect-broken-partitions --restore-recoverable --max-broken-parts-percentage 100
+    """
+    Then we get response contains
+    """
+        - name: <filename>
+          check: missing
+          recoverable: false
+          action: unrecoverable
+          action_detail: <detail>
+    """
+
+    Examples:
+    | storage | min_bytes  | filename           | detail                                                |
+    | Packed  | 1073741824 | data.packed        | Packed part cannot be regenerated from local metadata |
+    | Full    | 0          | p.proj/count.txt   | Projection files are not restored                     |
+    | Packed  | 1073741824 | p.proj/data.packed | Projection files are not restored                     |
+
+  @require_version_26.12
+  Scenario Outline: Preserve a partition with a broken Packed projection during <action>
+    When we execute queries on clickhouse01
+    """
+    CREATE TABLE default.unsafe_detach (id UInt64, PROJECTION p (SELECT id ORDER BY id))
+    ENGINE = MergeTree ORDER BY id
+    SETTINGS storage_policy = 'object_storage', min_bytes_for_full_part_storage = 0,
+             allow_remote_fs_zero_copy_replication = 1;
+    SYSTEM STOP MERGES default.unsafe_detach;
+    INSERT INTO default.unsafe_detach VALUES (0);
+    ALTER TABLE default.unsafe_detach MODIFY SETTING min_bytes_for_full_part_storage = 1073741824;
+    INSERT INTO default.unsafe_detach VALUES (1);
+    INSERT INTO default.unsafe_detach VALUES (2);
+    """
+    And we remove s3 object for active part 0 file checksums.txt from table default.unsafe_detach on clickhouse01
+    And we remove s3 object for active part 1 file p.proj/data.packed from table default.unsafe_detach on clickhouse01
+    When we execute command on clickhouse01
+    """
+    chadmin --format yaml data-store detect-broken-partitions <action> --max-broken-parts-percentage 100
+    """
+    Then we get response contains
+    """
+    action: detach_skipped
+    """
+    And we get response contains
+    """
+    DETACH skipped: a broken Packed projection can cause data loss in MergeTree
+    """
+    When we execute query on clickhouse01
+    """
+    SELECT arraySort(groupArray(id)) FROM default.unsafe_detach SETTINGS optimize_use_projections = 0
+    """
+    Then we get response
+    """
+    [0,1,2]
+    """
+
+    Examples:
+    | action                |
+    | --detach              |
+    | --reattach            |
+    | --restore-recoverable |
+
   Scenario Outline: Restore recoverable <filename> file for broken object storage part.
     When we execute queries on clickhouse01
     """

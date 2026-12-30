@@ -580,16 +580,15 @@ def test_attach_failure_restores_reason_prefix(tmp_path: Path) -> None:
     assert report[0]["action"] == "attach-failed"
 
 
+@pytest.mark.parametrize("lock_metadata_file", ["checksums.txt", "data.packed"])
 def test_old_zero_copy_locks_are_deleted_after_successful_attach(
-    tmp_path: Path,
+    tmp_path: Path, lock_metadata_file: str
 ) -> None:
     detached = tmp_path / "detached"
     source = detached / "broken-on-start_all_1_1_0"
     unprefixed = detached / "all_2_2_0"
-    write_metadata(source, "prefix/good")
-    write_metadata(source, "prefix/good", filename="checksums.txt")
-    write_metadata(unprefixed, "prefix/unprefixed")
-    write_metadata(unprefixed, "prefix/unprefixed", filename="checksums.txt")
+    write_metadata(source, "prefix/good", filename=lock_metadata_file)
+    write_metadata(unprefixed, "prefix/unprefixed", filename=lock_metadata_file)
     parts = [
         # system.detached_parts.name is the directory name, not the parsed
         # logical part name.
@@ -868,7 +867,7 @@ def test_detect_range_keeps_healthy_parts_and_skips_unsupported_responses(
 ) -> None:
     (tmp_path / "columns.txt").write_text("5\n1 3\n3 prefix/object\n0\n0\n")
     info = broken_partitions_recovery.BrokenPartInfo(
-        "db", "table", "all", "all_1_1_0", "Wide", 1, "LZ4"
+        "db", "table", "all", "all_1_1_0", "Wide", 1, "LZ4", "MergeTree"
     )
     monkeypatch.setattr(
         broken_partitions_recovery,

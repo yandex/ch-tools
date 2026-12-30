@@ -141,6 +141,8 @@ def _prepare_recovery(
         parse_qualified_table(target_table) if target_table is not None else None
     )
     source = resolve_recovery_source(ctx, database, table, part_name, part_path)
+    if (source.path / "data.packed").is_file():
+        raise ValueError(f"Part recovery does not support Packed parts: {source.path}")
     target = explicit_target or _generated_target_table(source)
     _assert_target_absent(ctx, target)
 
